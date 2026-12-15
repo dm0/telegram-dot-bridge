@@ -12,7 +12,8 @@ mode=${1:-validate}
 
 for setting in RELEASE_PROJECT RELEASE_REGION RELEASE_FUNCTION RELEASE_RUNTIME \
   RELEASE_ENTRY_POINT RELEASE_SOURCE RELEASE_RUNTIME_SA RELEASE_FUNCTION_BUILD_SA \
-  RELEASE_STAGE_BUCKET RELEASE_ARTIFACT_REPOSITORY RELEASE_MAX_INSTANCES; do
+  RELEASE_STAGE_BUCKET RELEASE_ARTIFACT_REPOSITORY RELEASE_MAX_INSTANCES \
+  RELEASE_ENV_FILE RELEASE_BOT_SECRET RELEASE_WEBHOOK_SECRET; do
   [[ -n ${!setting:-} ]] || fail "Required build setting is empty: $setting"
 done
 
@@ -36,14 +37,19 @@ done
 [[ $RELEASE_SOURCE =~ ^[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*$ ]] || fail 'SOURCE_DIR must be a relative subdirectory.'
 [[ -d $RELEASE_SOURCE && ! -L $RELEASE_SOURCE ]] || fail 'Application source directory does not exist.'
 [[ -f $RELEASE_SOURCE/.gcloudignore ]] || fail 'Application must define its .gcloudignore before release.'
+[[ $RELEASE_ENV_FILE =~ ^deploy/[A-Za-z0-9._-]+\.json$ && -f $RELEASE_ENV_FILE ]] || fail 'Runtime JSON configuration is missing.'
+for reference in "$RELEASE_BOT_SECRET" "$RELEASE_WEBHOOK_SECRET"; do
+  [[ $reference =~ ^[A-Za-z0-9_-]+:[1-9][0-9]*$ ]] || fail 'Secrets require a name:version reference with an explicit numeric version.'
+done
+python3 ci/validate-env.py "$RELEASE_ENV_FILE" "$RELEASE_PROJECT" "$RELEASE_REGION"
 
 if [[ $mode == validate ]]; then
   printf 'Validated release %s at %s.\n' "$RELEASE_TAG" "$RELEASE_COMMIT"
   exit 0
 fi
 
-# IAM invocation policy, secrets and environment variables are managed separately.
-# On updates, omitting those flags preserves their existing configuration.
+# Invocation IAM is managed separately. Runtime configuration is committed to
+# the build source; only Secret Manager references are passed to gcloud.
 # Google label values cannot contain dots, so record v1.2.3 as v1-2-3.
 gcloud functions deploy "$RELEASE_FUNCTION" \
   --quiet \
@@ -60,5 +66,7 @@ gcloud functions deploy "$RELEASE_FUNCTION" \
   --docker-repository="projects/$RELEASE_PROJECT/locations/$RELEASE_REGION/repositories/$RELEASE_ARTIFACT_REPOSITORY" \
   --min-instances=0 \
   --max-instances="$RELEASE_MAX_INSTANCES" \
+  --env-vars-file="$RELEASE_ENV_FILE" \
+  --update-secrets="TELEGRAM_BOT_TOKEN=$RELEASE_BOT_SECRET,TELEGRAM_WEBHOOK_SECRET=$RELEASE_WEBHOOK_SECRET" \
   --update-labels="release=${RELEASE_TAG//./-},commit=$RELEASE_COMMIT" \
   --serve-all-traffic-latest-revision

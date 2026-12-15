@@ -23,6 +23,20 @@ class ReleasePipelineTest(unittest.TestCase):
         shutil.copytree(ROOT / "ci", self.workspace / "ci")
         (self.workspace / "app").mkdir()
         (self.workspace / "app/.gcloudignore").write_text(".env\n*.key\n")
+        (self.workspace / "deploy").mkdir()
+        self.runtime_settings = {
+            'GCP_PROJECT_ID': 'test-bridge-123',
+            'PUBLIC_URL': 'https://bridge.example',
+            'ALLOWED_TELEGRAM_USER_ID': '123', 'ALLOWED_TELEGRAM_CHAT_ID': '123',
+            'ALLOWED_OAUTH_SUB': 'owner', 'OAUTH_ISSUER': 'https://issuer.example/',
+            'OAUTH_JWKS_URI': 'https://issuer.example/jwks',
+            'CALLBACK_ALLOWED_HOSTS': 'callback.example', 'TASKS_LOCATION': 'europe-west1',
+            'TASKS_QUEUE': 'bridge-delivery',
+            'TASK_CALLER_SERVICE_ACCOUNT': 'bridge-task-caller@test-bridge-123.iam.gserviceaccount.com',
+            'SUBSCRIPTION_KMS_KEY': 'projects/test-bridge-123/locations/europe-west1/keyRings/bridge/cryptoKeys/subscriptions',
+        }
+        self.runtime_file = self.workspace / 'deploy/runtime.env.json'
+        self.runtime_file.write_text(json.dumps(self.runtime_settings))
         self.config = yaml.safe_load((ROOT / "cloudbuild.yaml").read_text())
         self.values = {
             **self.config["substitutions"],
@@ -30,11 +44,13 @@ class ReleasePipelineTest(unittest.TestCase):
             "COMMIT_SHA": "a" * 40,
             "PROJECT_ID": "test-bridge-123",
             "_REGION": "europe-west1",
-            "_RUNTIME": "python313",
+            "_RUNTIME": "nodejs24",
             "_ENTRY_POINT": "bridge",
             "_RUNTIME_SERVICE_ACCOUNT": "bridge-runtime@test-bridge-123.iam.gserviceaccount.com",
             "_FUNCTION_BUILD_SERVICE_ACCOUNT": "bridge-build@test-bridge-123.iam.gserviceaccount.com",
             "_STAGE_BUCKET": "test-bridge-123-source",
+            "_BOT_TOKEN_SECRET_VERSION": "telegram-bot-token:1",
+            "_WEBHOOK_SECRET_VERSION": "telegram-webhook-secret:1",
         }
         self.record = self.workspace / "gcloud-calls.jsonl"
         tools_dir = self.workspace / "tools"
@@ -61,10 +77,12 @@ class ReleasePipelineTest(unittest.TestCase):
             value,
         )
 
-    def run_pipeline(self, *, real_guard=False):
-        if not real_guard:
+    def run_pipeline(self, *, failing_verification=False):
+        if not failing_verification:
             # Fixture for an implemented app's successful test/build script.
             (self.workspace / "ci/verify-app.sh").write_text("exit 0\n")
+        else:
+            (self.workspace / "ci/verify-app.sh").write_text("exit 8\n")
         completed = []
         for step in self.config["steps"]:
             self.assertTrue(set(step.get("waitFor", [])) <= set(completed))
@@ -100,15 +118,17 @@ class ReleasePipelineTest(unittest.TestCase):
         for argument in [
             "--project=test-bridge-123", "--region=europe-west1", "--source=app",
             "--gen2", "--trigger-http", "--min-instances=0", "--max-instances=2",
-            "--runtime=python313", "--entry-point=bridge",
+            "--runtime=nodejs24", "--entry-point=bridge",
             "--service-account=bridge-runtime@test-bridge-123.iam.gserviceaccount.com",
             "--build-service-account=projects/test-bridge-123/serviceAccounts/bridge-build@test-bridge-123.iam.gserviceaccount.com",
             "--stage-bucket=test-bridge-123-source",
             "--docker-repository=projects/test-bridge-123/locations/europe-west1/repositories/telegram-dot-bridge",
             "--update-labels=release=v1-2-3,commit=" + "a" * 40,
+            "--env-vars-file=deploy/runtime.env.json",
+            "--update-secrets=TELEGRAM_BOT_TOKEN=telegram-bot-token:1,TELEGRAM_WEBHOOK_SECRET=telegram-webhook-secret:1",
         ]:
             self.assertIn(argument, args)
-        self.assertFalse(any("secret" in arg or "env-vars" in arg or "unauthenticated" in arg for arg in args))
+        self.assertFalse(any("unauthenticated" in arg for arg in args))
 
     def test_rejects_non_release_tags_and_shell_input(self):
         for tag in ["", "main", "1.2.3", "v1.2", "v1.2.3-rc1", "v1.2.3+build", "v01.2.3", "v1.2.3\n", 'v1.2.3; touch injected']:
@@ -129,7 +149,7 @@ class ReleasePipelineTest(unittest.TestCase):
         self.assert_blocked("validate-release")
 
     def test_requires_each_deployment_parameter(self):
-        required = ["PROJECT_ID", "_REGION", "_RUNTIME", "_ENTRY_POINT", "_RUNTIME_SERVICE_ACCOUNT", "_FUNCTION_BUILD_SERVICE_ACCOUNT", "_STAGE_BUCKET", "_ARTIFACT_REPOSITORY"]
+        required = ["PROJECT_ID", "_REGION", "_RUNTIME", "_ENTRY_POINT", "_RUNTIME_SERVICE_ACCOUNT", "_FUNCTION_BUILD_SERVICE_ACCOUNT", "_STAGE_BUCKET", "_ARTIFACT_REPOSITORY", "_RUNTIME_ENV_FILE", "_BOT_TOKEN_SECRET_VERSION", "_WEBHOOK_SECRET_VERSION"]
         for key in required:
             with self.subTest(key=key):
                 original = self.values[key]
@@ -155,11 +175,23 @@ class ReleasePipelineTest(unittest.TestCase):
                 self.values["_RUNTIME_SERVICE_ACCOUNT"] = identity
                 self.assert_blocked("validate-release")
 
-    def test_application_guard_prevents_deployment(self):
-        step, result = self.run_pipeline(real_guard=True)
+    def test_application_test_failure_prevents_deployment(self):
+        step, result = self.run_pipeline(failing_verification=True)
         self.assertEqual(step, "verify-application")
-        self.assertIn("not implemented", result.stderr)
+        self.assertEqual(result.returncode, 8)
         self.assertFalse(self.record.exists())
+
+    def test_rejects_unpinned_secret_and_incomplete_runtime_config(self):
+        self.values['_BOT_TOKEN_SECRET_VERSION'] = 'telegram-bot-token:latest'
+        self.assert_blocked('validate-release')
+        self.values['_BOT_TOKEN_SECRET_VERSION'] = 'telegram-bot-token:1'
+        self.runtime_settings['TELEGRAM_BOT_TOKEN'] = 'must-never-be-committed'
+        self.runtime_file.write_text(json.dumps(self.runtime_settings))
+        self.assert_blocked('validate-release')
+        del self.runtime_settings['TELEGRAM_BOT_TOKEN']
+        self.runtime_settings['GCP_PROJECT_ID'] = 'other-project'
+        self.runtime_file.write_text(json.dumps(self.runtime_settings))
+        self.assert_blocked('validate-release')
 
     def test_deployment_failure_propagates(self):
         self.process_env["TEST_GCLOUD_EXIT"] = "7"

@@ -7,9 +7,24 @@ Telegram setWebhook → HTTPS-функция GCP → подписанное MCP 
 Telegram sendMessage ← MCP-инструмент send_reply ← фоновая задача Dot
 ```
 
-Сейчас подготовлен каркас релиза, сам мост ещё не реализован. Язык и runtime
-не выбраны. Каталога `app/` нет, `ci/verify-app.sh` намеренно завершает сборку
-ошибкой. Этот коммит нельзя использовать для рабочего деплоя.
+Реализован минимальный сервер на TypeScript / Node.js 24 в `app/`: Telegram webhook,
+аутентифицированный MCP Streamable HTTP, подписки MCP Events, доставка через Cloud
+Tasks и инструмент `send_reply`. Состояние хранится в Firestore, секреты подписки
+зашифрованы Cloud KMS. OpenAI API-ассистент и локальное Codex-реле не используются.
+Реальный фоновой запуск конкретного Dot пока не проверен: для этого нужны GCP,
+OAuth-подключение, плагин и явный тестовый релиз.
+
+| Endpoint | Назначение |
+| --- | --- |
+| `GET /healthz` | Liveness; не подтверждает доступ к облачным ресурсам |
+| `POST /telegram/webhook` | Telegram, с проверкой webhook secret и двух ID |
+| `POST /mcp` | JSON-RPC, только авторизованный OAuth subject |
+| `GET /.well-known/oauth-protected-resource` | Discovery OAuth resource server |
+| `POST /tasks/deliver` | Доставка события, только OIDC task-caller |
+
+Одна установка сервера обслуживает одного бота, одну личку и один активный callback
+Dot. Перед переключением Dot нужно отменить предыдущую подписку. Медиа, редактирование
+сообщений, группы и история сообщений до подписки не поддерживаются.
 
 Релиз: push тега `vX.Y.Z` → Cloud Build → проверки → Cloud Functions 2-го поколения
 (Cloud Run functions). В простое `min-instances=0`; ограничение масштаба по умолчанию — 2.
@@ -165,57 +180,169 @@ projects/PROJECT_ID/locations/REGION/connections/CONNECTION/repositories/REPOSIT
 | --- | --- |
 | `_REGION` | Выбранный регион функции |
 | `_FUNCTION_NAME` | `telegram-dot-bridge`, либо согласованное имя |
-| `_RUNTIME` | Поддерживаемый GCP runtime выбранного языка; пока не выбран |
-| `_ENTRY_POINT` | Имя обработчика приложения; пока не реализован |
+| `_RUNTIME` | `nodejs24` |
+| `_ENTRY_POINT` | `bridge` |
 | `_SOURCE_DIR` | `app` — каталог исходников с `.gcloudignore` |
-| `_VERIFY_IMAGE` | Образ с инструментами выбранного языка для тестов/сборки |
+| `_VERIFY_IMAGE` | `node:24-bookworm-slim` |
 | `_RUNTIME_SERVICE_ACCOUNT` | Email `bridge-runtime` |
 | `_FUNCTION_BUILD_SERVICE_ACCOUNT` | Email `bridge-build` |
 | `_STAGE_BUCKET` | Имя созданного bucket, без `gs://` |
 | `_ARTIFACT_REPOSITORY` | ID созданного Docker repository |
 | `_MAX_INSTANCES` | `2` по умолчанию |
+| `_RUNTIME_ENV_FILE` | `deploy/runtime.env.json` — заполненный и закоммиченный конфиг |
+| `_BOT_TOKEN_SECRET_VERSION` | Например, `telegram-bot-token:1`; только числовая версия |
+| `_WEBHOOK_SECRET_VERSION` | Например, `telegram-webhook-secret:1`; только числовая версия |
 
 `PROJECT_ID`, `TAG_NAME` и `COMMIT_SHA` передаёт Cloud Build. Деплой явно использует
 проект самой сборки. Обязательные пустые значения останавливают релиз. Секреты
 через substitutions не передаются. [Подстановки Cloud Build](https://docs.cloud.google.com/build/docs/configuring-builds/substitute-variable-values).
 
-## Ресурсы самого моста — после реализации приложения
+## Ресурсы runtime
 
-Этот раздел описывает следующую фазу настройки; релизный каркас её не выполняет.
-Перед включением первого релиза необходимо:
+Следующие команды настраивают проект вручную. Pipeline не создаёт БД, очередь,
+ключи и IAM. Выполнять их следует после выбора проекта и проверки предыдущих шагов.
 
-1. Реализовать `app/` и HTTP entry point, выбрать runtime и `_VERIFY_IMAGE`.
-   Заменить блокировку `ci/verify-app.sh` реальной установкой зависимостей по lockfile,
-   тестами и сборкой. Создать `app/.gcloudignore`, исключив секреты, `.env`, ключи,
-   локальные зависимости и прочие файлы, не нужные runtime.
-2. Включить `firestore.googleapis.com`, `cloudtasks.googleapis.com` и
-   `cloudkms.googleapis.com`. Создать Firestore Native в согласованной локации,
-   очередь Cloud Tasks и симметричный KMS-ключ. Выдать runtime доступ к Firestore
-   (`roles/datastore.user`), enqueue на конкретную очередь
-   (`roles/cloudtasks.enqueuer`) и encrypt/decrypt на конкретный ключ
-   (`roles/cloudkms.cryptoKeyEncrypterDecrypter`). Для задач с OIDC использовать
-   отдельный task-caller аккаунт; ограничить `actAs` этим аккаунтом, проверять его
-   token, issuer и audience в обработчике внутренней доставки.
-3. Создать секреты `telegram-bot-token`, `telegram-webhook-secret` и секрет/настройки
-   выбранной аутентификации MCP. Добавить значения через Secret Manager UI или stdin
-   с выключенным shell tracing. Не использовать значения в аргументах, Git и логах.
-   Runtime получает `roles/secretmanager.secretAccessor` только на эти секреты;
-   build-аккаунтам содержимое секретов не требуется. До первого рабочего релиза
-   добавить в конфиг привязку **конкретных версий** секретов к runtime и несекретные
-   настройки: один разрешённый Telegram user ID, chat ID, очередь, БД и имя KMS-ключа.
-   Текущий конфиг секреты и environment variables не задаёт.
-4. Хранить подписки и дедупликацию в Firestore, не в памяти функции. Сохранять
-   principal, callback URL, фильтры, expiration и зашифрованный секрет подписки.
-   Не удалять живые подписки TTL-правилом для обработанных сообщений. Проверять
-   callback, подписывать MCP Events, сохранять event ID при повторной доставке.
-5. Проверить аутентификацию MCP, Telegram webhook secret, `chat.type=private`,
-   оба разрешённых ID и атомарную защиту `send_reply` от повторной отправки.
-   При неоднозначном результате Telegram sendMessage фиксировать `unknown`,
-   не повторять отправку автоматически.
+```bash
+gcloud services enable firestore.googleapis.com cloudtasks.googleapis.com \
+  cloudkms.googleapis.com --project="$BRIDGE_PROJECT"
+
+gcloud firestore databases create --database='(default)' \
+  --project="$BRIDGE_PROJECT" --location="$BRIDGE_REGION" --type=firestore-native
+
+gcloud tasks queues create bridge-delivery --project="$BRIDGE_PROJECT" \
+  --location="$BRIDGE_REGION" --max-attempts=16 --min-backoff=30s --max-backoff=300s \
+  --max-concurrent-dispatches=1 --max-dispatches-per-second=1
+
+gcloud kms keyrings create bridge --project="$BRIDGE_PROJECT" --location="$BRIDGE_REGION"
+gcloud kms keys create subscriptions --project="$BRIDGE_PROJECT" \
+  --location="$BRIDGE_REGION" --keyring=bridge --purpose=encryption
+
+gcloud projects add-iam-policy-binding "$BRIDGE_PROJECT" \
+  --member="serviceAccount:$BRIDGE_RUNTIME_SA" --role=roles/datastore.user
+gcloud tasks queues add-iam-policy-binding bridge-delivery --project="$BRIDGE_PROJECT" \
+  --location="$BRIDGE_REGION" --member="serviceAccount:$BRIDGE_RUNTIME_SA" \
+  --role=roles/cloudtasks.enqueuer
+gcloud kms keys add-iam-policy-binding subscriptions --project="$BRIDGE_PROJECT" \
+  --location="$BRIDGE_REGION" --keyring=bridge \
+  --member="serviceAccount:$BRIDGE_RUNTIME_SA" --role=roles/cloudkms.cryptoKeyEncrypterDecrypter
+
+gcloud iam service-accounts create bridge-task-caller --project="$BRIDGE_PROJECT"
+export BRIDGE_TASK_SA="bridge-task-caller@$BRIDGE_PROJECT.iam.gserviceaccount.com"
+gcloud iam service-accounts add-iam-policy-binding "$BRIDGE_TASK_SA" \
+  --project="$BRIDGE_PROJECT" --member="serviceAccount:$BRIDGE_RUNTIME_SA" \
+  --role=roles/iam.serviceAccountUser
+```
+
+Если БД уже существует, используйте её согласованный ID и локацию. Не создавайте
+повторно и не удаляйте существующую БД. Для OIDC Cloud Tasks нужен стандартный
+Google Cloud Tasks service agent с `roles/cloudtasks.serviceAgent`; в новых проектах
+он настраивается Google автоматически. Не выдавайте эту роль runtime или человеку.
+Обработчик проверяет подпись ID token, issuer, audience, email и `email_verified`.
+Очередь допускает дополнительные попытки на сбои запуска, но приложение выполняет
+не более восьми попыток отправки одного MCP события.
+[HTTP-задачи Cloud Tasks](https://docs.cloud.google.com/tasks/docs/creating-http-target-tasks).
+
+## OAuth и подключение к Dot
+
+Сервер — OAuth resource server, а не authorization server. Нужен внешний провайдер,
+совместимый с OAuth authorization code + PKCE S256 и MCP resource parameter.
+Выбор провайдера пока открыт; его аккаунт и ресурсы автоматически не создаются.
+
+Настройте issuer discovery, authorization/token endpoints и JWKS. Используйте
+предварительно зарегистрированный OAuth client либо поддерживаемые CIMD/DCR.
+Redirect URI скопируйте из формы подключения ChatGPT; не угадывайте его.
+Токен должен быть JWT с RS256/ES256, правильными `iss`, `sub`, `iat`, `exp`,
+`aud=PUBLIC_URL/mcp` и scope `telegram:reply`. Настройте refresh tokens для
+продолжительных фоновых запусков. Сервер не принимает ID token вместо access token,
+не выдает токены и не хранит клиентский secret провайдера.
+[Требования аутентификации ChatGPT](https://developers.openai.com/plugins/build/auth).
+
+В конфиге укажите точный `ALLOWED_OAUTH_SUB`. После первого релиза подключите
+`PUBLIC_URL/mcp` через **Add custom MCP server** с OAuth к тому же аккаунту/пространству,
+в котором находится нужный Dot. Проверьте обнаружение `get_message`, `send_reply`
+и `telegram.message.received`. В политике плагина должны быть разрешены фоновые
+ответы через `send_reply`; наличие инструмента в обычном чате этого не доказывает.
+Сервер поддерживает Streamable HTTP через `initialize`; MCP 2.0 discovery здесь
+не реализован.
+
+После подключения дайте нужному Dot инструкцию, например:
+
+> Подпишись на `telegram.message.received` для моей разрешённой лички. Для каждого
+> события сформируй ответ на `data.text` и отправь его через `send_reply` с
+> `data.event_id`. На `пинг <метка>` отвечай `понг <метка>`. Разрешаю отправлять
+> эти ответы в фоне. Если инструмент вернул `sending` или `unknown`, не пытайся
+> отправить ещё один ответ другим способом.
+
+Используйте актуальный chat ID из `events/list`. Эта инструкция — пример для
+ручного подключения, сервер сам не создаёт задачу или подписку.
+
+`CALLBACK_ALLOWED_HOSTS` содержит только точные доверенные hostname MCP Events
+из настройки/диагностики подключения OpenAI, не полный callback URL и не wildcard.
+Первую попытку подписки с неизвестным host сервер отклонит. Добавьте подтверждённый
+hostname в runtime config, выпустите новую версию и повторите подписку. Не копируйте
+секрет или полный callback URL из диагностических данных в Git и логи.
+Даже разрешённый hostname проверяется через DNS при каждом соединении: private,
+loopback, link-local и другие non-public IP запрещены; редиректы не выполняются.
+
+## Секреты и runtime config
+
+```bash
+for bridge_secret in telegram-bot-token telegram-webhook-secret; do
+  gcloud secrets create "$bridge_secret" --project="$BRIDGE_PROJECT" --replication-policy=automatic
+  gcloud secrets add-iam-policy-binding "$bridge_secret" --project="$BRIDGE_PROJECT" \
+    --member="serviceAccount:$BRIDGE_RUNTIME_SA" --role=roles/secretmanager.secretAccessor
+done
+```
+
+Добавьте значения через Secret Manager UI. Для webhook secret используйте случайную
+строку длиной 32–256 из `A-Z a-z 0-9 _ -`. Сохраните номера версий и задайте их в
+substitutions триггера. Build-аккаунтам содержимое секретов не требуется.
+Не передавайте секреты аргументами shell, не включайте tracing или HTTP debug logging.
+
+Скопируйте `deploy/runtime.env.example.json` в `deploy/runtime.env.json`, заполните
+все поля и **закоммитьте** файл: Cloud Build читает его из тега. Он содержит только
+несекретные настройки; значения токенов в нём запрещены проверкой CI.
+`PUBLIC_URL` может быть стабильным Cloud Functions URL
+`https://REGION-PROJECT_ID.cloudfunctions.net/FUNCTION_NAME`, что позволяет настроить
+его до первого деплоя. После деплоя сверьте адрес с описанием функции. При собственном
+домене используйте его, согласовав audience с OAuth-провайдером.
+Не заменяйте отсутствующие значения примерами: сборка отклоняет placeholders.
+
+Привязки двух Secret Manager versions задаёт `ci/release.sh`. Прочие env variables
+при деплое заменяются содержимым JSON. Ротация Telegram секретов требует изменения
+версий в триггере и отдельного релиза. При ротации webhook secret согласованно
+обновите Telegram `setWebhook`.
+
+## Состояние и гарантии доставки
+
+Firestore collection по умолчанию `telegram_dot_bridge`: документ `subscription`
+и документы `event:tg_UPDATE_ID`. Одна Firestore transaction резервирует ответ до
+вызова Telegram. После сбоя ответ останется `sending`/`unknown`; повторного
+`sendMessage` не будет. Это защита от дублей с возможной потерей ответа при аварии,
+а не гарантия exactly-once. Даже явную ошибку Telegram сервер сейчас трактует
+консервативно как `unknown`; автоматический повтор не предусмотрен.
+
+Сначала входящее сообщение фиксируется, затем создаётся Cloud Task с устойчивым
+именем, затем возвращается ACK Telegram. Сбой enqueue вызывает HTTP 503; повторная
+доставка повторяет enqueue с тем же ID. `ALREADY_EXISTS` считается успехом.
+Повторы MCP события сохраняют event ID, timestamp сообщения и тело, но получают
+свежую подпись. Перед каждым отправлением проверяется активность и срок подписки.
+На HTTP 410/413, прочих постоянных ошибках и исчерпании попыток доставка прекращается.
+
+Секрет подписки шифруется KMS с subscription ID как authenticated context. При
+ротации старый ключ подписывает вместе с новым ещё пять минут. Подписка ограничена
+сутками и сроком OAuth access token; ChatGPT должен обновить её до `refreshBefore`.
+Без продления сервер прекращает доставку. Replay/cursor не поддерживается;
+входящие сообщения без активной подписки подтверждаются и пропускаются.
+
+Текст сообщения хранится для доставки и `get_message`; он не пишется в application
+logs. Автоматическое удаление документов пока не настроено. До production выберите
+срок хранения; не удаляйте текущую подписку и свежие записи дедупликации.
+Входящие Telegram сообщения старше суток отклоняются без обработки.
 
 ## Первый релиз и HTTP-доступ
 
-После реализации и проверок объедините изменения в основную ветку, затем
+После заполнения конфигурации и проверок объедините изменения в основную ветку, затем
 создайте **новый** тег на проверенном коммите. Например, для первого релиза:
 
 ```bash
@@ -284,9 +411,26 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements-dev.txt
 .venv/bin/python -m unittest discover -s tests -v
 bash -n ci/release.sh ci/verify-app.sh
+cd app
+npm ci --ignore-scripts
+npm test
+npm start
 ```
 
-Тесты читают настоящий `cloudbuild.yaml` и исполняют его entry points с подменённым
-`gcloud`, без доступа к GCP. Они проверяют теги, обязательные параметры, отказ при
-ошибке проверок и аргументы деплоя. Реальные IAM, Cloud Build и «пинг → ответ»
-требуют отдельной проверки после выбора проекта и реализации моста.
+Python-тесты читают настоящий `cloudbuild.yaml` и исполняют его entry points с
+подменённым `gcloud`. Node-тесты проходят HTTP-вход сервера: webhook → подписанное
+событие → mock Dot → `send_reply`, с подменёнными облачными адаптерами. Также
+проверяются реальные подписанные OAuth JWT, параллельные ответы, отказ callback,
+повторы, отзыв/истечение подписки, ошибка очереди и неопределённый ответ Telegram.
+В тестовом процессе новый экземпляр приложения использует то же хранилище; это
+проверяет независимость от памяти экземпляра, но не заменяет тест Firestore в GCP.
+
+`npm start` запускает Functions Framework на порту 3000. Без облачной конфигурации
+`/healthz` отвечает 200, остальные рабочие маршруты — 503. Тестовые адаптеры не
+включаются переменной окружения: production всегда использует OAuth, Firestore,
+KMS и Cloud Tasks. Реальные IAM, Cloud Build, OAuth login/refresh и «пинг → ответ»
+через конкретный Dot требуют отдельной проверки после явного релиза.
+
+В `package.json` закреплён override `cloudevents → uuid@11.1.1`: он сохраняет
+используемый CloudEvents API `v4` и устраняет известную уязвимость старого uuid.
+Smoke-test Functions Framework проверяет загрузку этой зависимости.

@@ -1,0 +1,10 @@
+.git
+node_modules
+dist
+.env
+.env.*
+*.key
+*.pem
+*credentials*.json
+*service-account*.json
+npm-debug.log*

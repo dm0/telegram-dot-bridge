@@ -19,6 +19,9 @@ steps:
       - 'RELEASE_STAGE_BUCKET=${_STAGE_BUCKET}'
       - 'RELEASE_ARTIFACT_REPOSITORY=${_ARTIFACT_REPOSITORY}'
       - 'RELEASE_MAX_INSTANCES=${_MAX_INSTANCES}'
+      - 'RELEASE_ENV_FILE=${_RUNTIME_ENV_FILE}'
+      - 'RELEASE_BOT_SECRET=${_BOT_TOKEN_SECRET_VERSION}'
+      - 'RELEASE_WEBHOOK_SECRET=${_WEBHOOK_SECRET_VERSION}'
   - id: verify-application
     name: '${_VERIFY_IMAGE}'
     entrypoint: bash
@@ -34,16 +37,18 @@ steps:
 substitutions:
   _REGION: ''
   _FUNCTION_NAME: telegram-dot-bridge
-  _RUNTIME: ''
-  _ENTRY_POINT: ''
+  _RUNTIME: nodejs24
+  _ENTRY_POINT: bridge
   _SOURCE_DIR: app
   _RUNTIME_SERVICE_ACCOUNT: ''
   _FUNCTION_BUILD_SERVICE_ACCOUNT: ''
   _STAGE_BUCKET: ''
   _ARTIFACT_REPOSITORY: telegram-dot-bridge
   _MAX_INSTANCES: '2'
-  # Replace with the selected language's test/build image when implementing app/.
-  _VERIFY_IMAGE: ubuntu:24.04
+  _VERIFY_IMAGE: node:24-bookworm-slim
+  _RUNTIME_ENV_FILE: deploy/runtime.env.json
+  _BOT_TOKEN_SECRET_VERSION: ''
+  _WEBHOOK_SECRET_VERSION: ''
 
 options:
   logging: CLOUD_LOGGING_ONLY

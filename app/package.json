@@ -1,0 +1,37 @@
+{
+  "name": "telegram-dot-bridge",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/src/index.js",
+  "engines": {
+    "node": "24.x"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "gcp-build": "npm run build",
+    "test": "npm run build && node --test dist/test/*.test.js",
+    "start": "functions-framework --target=bridge --port=3000"
+  },
+  "dependencies": {
+    "@google-cloud/firestore": "9.4.1",
+    "@google-cloud/functions-framework": "5.0.5",
+    "@google-cloud/kms": "6.5.0",
+    "@google-cloud/tasks": "7.4.0",
+    "express": "5.3.0",
+    "google-auth-library": "11.4.1",
+    "ipaddr.js": "2.5.0",
+    "jose": "6.3.1",
+    "standardwebhooks": "1.4.2"
+  },
+  "devDependencies": {
+    "@types/express": "5.0.6",
+    "@types/node": "24.19.5",
+    "typescript": "7.0.2"
+  },
+  "overrides": {
+    "cloudevents": {
+      "uuid": "11.1.1"
+    }
+  }
+}

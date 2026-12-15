@@ -1,0 +1,314 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import express from 'express';
+import { Webhook } from 'standardwebhooks';
+import { callbackUrl, equal, hash } from './security.js';
+import { Fault, type Config, type Dependencies, type Message, type Principal, type Subscription } from './model.js';
+
+const EVENT = 'telegram.message.received';
+const DAY = 86_400_000;
+const object = (value: unknown): Record<string, any> => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Fault(-32602, 'Expected object');
+  return value as Record<string, any>;
+};
+const exact = (value: Record<string, any>, keys: string[]) => {
+  if (Object.keys(value).some(key => !keys.includes(key))) throw new Fault(-32602, 'Unexpected property');
+};
+const eventKey = (id: string) => {
+  if (!/^tg_[0-9]+$/.test(id)) throw new Fault(-32602, 'Invalid event_id');
+  return `event:${id}`;
+};
+const toolResult = (result: unknown) => ({ content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result });
+const idSchema = { type: 'string', pattern: '^tg_[0-9]+$' };
+const subscriptionId = (owner: string, url: string, chat: string) => `sub_${hash(JSON.stringify([owner, url, EVENT, { chat_id: chat }]))}`;
+
+export function createApp(config: Config, deps: Dependencies) {
+  const app = express();
+  app.disable('x-powered-by');
+  app.use((req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    // Functions Framework may already have parsed the body before this app runs.
+    const raw = (req as typeof req & { rawBody?: Buffer }).rawBody;
+    if ((raw && raw.length > 256 * 1024) || Number(req.headers['content-length'] ?? 0) > 256 * 1024) {
+      res.sendStatus(413); return;
+    }
+    next();
+  });
+  app.use(express.json({ limit: '256kb', strict: true }));
+  app.get('/healthz', (_req, res) => res.json({ ok: true }));
+  for (const path of ['/.well-known/oauth-protected-resource', '/.well-known/oauth-protected-resource/mcp']) {
+    app.get(path, (_req, res) => res.json({
+      resource: `${config.publicUrl}/mcp`, authorization_servers: [config.oauthIssuer],
+      scopes_supported: ['telegram:reply'], bearer_methods_supported: ['header'],
+    }));
+  }
+
+  async function signedPost(subscription: Subscription, body: string, webhookId: string, secret: string) {
+    const date = new Date(deps.now());
+    const signatures = [new Webhook(secret).sign(webhookId, date, body)];
+    if (subscription.previousSecret && (subscription.rotateUntil ?? 0) > deps.now()) {
+      signatures.push(new Webhook(await deps.sealer.open(subscription.previousSecret, subscription.id)).sign(webhookId, date, body));
+    }
+    return deps.postCallback(subscription.url, body, {
+      'content-type': 'application/json', 'webhook-id': webhookId,
+      'webhook-timestamp': String(Math.floor(date.getTime() / 1000)),
+      'webhook-signature': signatures.join(' '), 'X-MCP-Subscription-Id': subscription.id,
+    });
+  }
+
+  async function subscribe(params: Record<string, any>, principal: Principal) {
+    exact(params, ['name', 'arguments', 'delivery', 'ttlMs', 'cursor', '_meta']);
+    if (params.name !== EVENT || (params.cursor !== undefined && params.cursor !== null)) throw new Fault(-32602, 'Unsupported event or cursor');
+    const args = object(params.arguments);
+    exact(args, ['chat_id']);
+    if (args.chat_id !== config.allowedChat) throw new Fault(-32602, 'Chat not allowed');
+    const delivery = object(params.delivery);
+    exact(delivery, ['mode', 'url', 'secret']);
+    if (delivery.mode !== 'webhook' || typeof delivery.url !== 'string' || typeof delivery.secret !== 'string') throw new Fault(-32602, 'Invalid delivery');
+    try { callbackUrl(delivery.url, config.callbackHosts); } catch { throw new Fault(-32602, 'Callback destination not allowed'); }
+    const encoded = delivery.secret.slice(6);
+    if (!delivery.secret.startsWith('whsec_') || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded) ||
+        Buffer.from(encoded, 'base64').toString('base64').replace(/=+$/, '') !== encoded.replace(/=+$/, '') ||
+        Buffer.from(encoded, 'base64').length < 24 || Buffer.from(encoded, 'base64').length > 64) throw new Fault(-32602, 'Invalid signing secret');
+    const ttl = params.ttlMs === undefined || params.ttlMs === null ? DAY : params.ttlMs;
+    if (!Number.isSafeInteger(ttl) || ttl <= 0) throw new Fault(-32602, 'Invalid ttlMs');
+    const now = deps.now();
+    const expiresAt = Math.min(now + Math.min(ttl, DAY), principal.expiresAt);
+    if (expiresAt <= now + 1000) throw new Fault(-32602, 'Reauthenticate before subscribing');
+    const id = subscriptionId(principal.sub, delivery.url, args.chat_id);
+    const existing = await deps.store.get<Subscription>('subscription');
+    const secret = await deps.sealer.seal(delivery.secret, id);
+    const candidate: Subscription = {
+      id, epoch: randomUUID(), owner: principal.sub, chatId: args.chat_id, url: delivery.url, secret,
+      expiresAt, verifiedUntil: now + 300_000, active: true,
+    };
+    // Cache only successful verification, scoped to this principal and exact URL.
+    if (!(existing?.active && existing.id === id && existing.verifiedUntil > now)) {
+      const challenge = randomBytes(32).toString('base64url');
+      try {
+        const response = await signedPost(candidate, JSON.stringify({ type: 'verification', challenge }), `verify_${randomUUID()}`, delivery.secret);
+        if (response.status < 200 || response.status >= 300 || !equal(String(JSON.parse(response.body).challenge), challenge)) throw new Error('Challenge failed');
+      } catch { throw new Fault(-32015, 'Callback verification failed', 'challenge_failed'); }
+    } else candidate.verifiedUntil = existing.verifiedUntil;
+    const previousPlain = existing?.id === id && existing.secret ? await deps.sealer.open(existing.secret, id) : undefined;
+    await deps.store.change<Subscription, void>('subscription', current => {
+      if (current?.active && current.expiresAt > now && current.id !== id) throw new Fault(-32602, 'Unsubscribe the existing Dot before connecting another callback');
+      // Avoid overwriting a concurrent refresh/rotation with a stale snapshot.
+      if (JSON.stringify(current) !== JSON.stringify(existing)) throw new Fault(-32000, 'Subscription changed; retry');
+      if (current?.active && current.id === id) candidate.epoch = current.epoch;
+      if (current?.active && previousPlain && previousPlain !== delivery.secret) {
+        candidate.previousSecret = current.secret;
+        candidate.rotateUntil = now + 300_000;
+      } else if (current?.previousSecret && (current.rotateUntil ?? 0) > now) {
+        candidate.previousSecret = current.previousSecret;
+        candidate.rotateUntil = current.rotateUntil;
+      }
+      return { value: candidate, result: undefined };
+    });
+    return { id, refreshBefore: new Date(expiresAt).toISOString(), cursor: null, truncated: false };
+  }
+
+  async function accessibleMessage(id: string, principal: Principal) {
+    const message = await deps.store.get<Message>(eventKey(id));
+    const subscription = await deps.store.get<Subscription>('subscription');
+    if (!message || message.owner !== principal.sub || message.chatId !== config.allowedChat || message.userId !== config.allowedUser || message.createdAt + DAY < deps.now() ||
+        !subscription?.active || subscription.owner !== config.allowedSubject || subscription.expiresAt <= deps.now() ||
+        subscription.chatId !== message.chatId || message.subscriptionId !== subscription.id || message.epoch !== subscription.epoch) throw new Fault(-32602, 'Event unavailable');
+    return message;
+  }
+
+  async function rpc(method: string, params: Record<string, any>, principal: Principal): Promise<unknown> {
+    switch (method) {
+      case 'initialize': return {
+        protocolVersion: ['2025-03-26', '2025-06-18', '2025-11-25'].includes(params.protocolVersion) ? params.protocolVersion : '2025-11-25',
+        capabilities: { tools: {}, events: {} }, serverInfo: { name: 'telegram-dot-bridge', version: '0.0.0' },
+      };
+      case 'ping': return {};
+      case 'events/list': return { events: [{
+        name: EVENT, description: 'A text message from the single authorized private Telegram chat.', delivery: ['webhook'],
+        inputSchema: { type: 'object', properties: { chat_id: { type: 'string', enum: [config.allowedChat] } }, required: ['chat_id'], additionalProperties: false },
+        payloadSchema: { type: 'object', properties: {
+          event_id: idSchema, chat_id: { type: 'string' }, user_id: { type: 'string' },
+          message_id: { type: 'integer' }, text: { type: 'string' },
+        }, required: ['event_id', 'chat_id', 'user_id', 'message_id', 'text'], additionalProperties: false },
+      }] };
+      case 'events/subscribe': return subscribe(params, principal);
+      case 'events/unsubscribe': {
+        exact(params, ['name', 'arguments', 'delivery', '_meta']);
+        const args = object(params.arguments);
+        const delivery = object(params.delivery);
+        exact(args, ['chat_id']); exact(delivery, ['mode', 'url']);
+        if (params.name !== EVENT || args.chat_id !== config.allowedChat || delivery.mode !== 'webhook' || typeof delivery.url !== 'string') throw new Fault(-32602, 'Invalid subscription identity');
+        const id = subscriptionId(principal.sub, delivery.url, args.chat_id);
+        const existing = await deps.store.get<Subscription>('subscription');
+        if (!existing || existing.id !== id || existing.owner !== principal.sub) return {};
+        await deps.store.change<Subscription, void>('subscription', current => {
+          const value = current ?? existing;
+          return { value: value.id === id && value.owner === principal.sub ? { ...value, active: false, secret: '', previousSecret: '', rotateUntil: 0 } : value, result: undefined };
+        });
+        return {};
+      }
+      case 'tools/list': return { tools: [
+        { name: 'get_message', description: 'Read an authorized Telegram message by its event ID.',
+          inputSchema: { type: 'object', properties: { event_id: idSchema }, required: ['event_id'], additionalProperties: false },
+          annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+          securitySchemes: [{ type: 'oauth2', scopes: ['telegram:reply'] }] },
+        { name: 'send_reply', description: 'Send one text reply to the private chat bound to a Telegram event. Repeated calls never send a second reply; unknown means delivery could not be confirmed.',
+          inputSchema: { type: 'object', properties: { event_id: idSchema, text: { type: 'string', minLength: 1, maxLength: 4096 } }, required: ['event_id', 'text'], additionalProperties: false },
+          annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+          securitySchemes: [{ type: 'oauth2', scopes: ['telegram:reply'] }] },
+      ] };
+      case 'tools/call': {
+        exact(params, ['name', 'arguments', '_meta']);
+        const args = object(params.arguments);
+        if (typeof args.event_id !== 'string') throw new Fault(-32602, 'event_id required');
+        const message = await accessibleMessage(args.event_id, principal);
+        if (params.name === 'get_message') {
+          exact(args, ['event_id']);
+          return toolResult({ event_id: message.eventId, text: message.text, message_id: message.messageId, reply: message.reply?.state ?? 'none' });
+        }
+        if (params.name !== 'send_reply') throw new Fault(-32602, 'Unknown tool');
+        exact(args, ['event_id', 'text']);
+        if (typeof args.text !== 'string' || args.text.length === 0 || args.text.length > 4096) throw new Fault(-32602, 'Invalid text length');
+        const textHash = hash(args.text);
+        const claimed = await deps.store.change<Message, boolean>(eventKey(message.eventId), current => {
+          if (!current) throw new Fault(-32602, 'Event unavailable');
+          if (current.reply) {
+            if (current.reply.hash !== textHash) throw new Fault(-32602, 'A reply with different text is already reserved');
+            return { value: current, result: false };
+          }
+          return { value: { ...current, reply: { state: 'sending', hash: textHash, startedAt: deps.now() } }, result: true };
+        });
+        if (claimed) {
+          // A durable reservation is never released. A process crash/timeout may
+          // leave sending/unknown, but cannot cause a second sendMessage call.
+          let reply: Message['reply'];
+          try {
+            const messageId = await deps.sendTelegram(message.chatId, message.messageId, args.text);
+            reply = { state: 'sent', hash: textHash, startedAt: deps.now(), messageId };
+          } catch { reply = { state: 'unknown', hash: textHash, startedAt: deps.now() }; }
+          await deps.store.change<Message, void>(eventKey(message.eventId), current => ({ value: { ...current!, reply }, result: undefined }));
+        }
+        const reply = (await deps.store.get<Message>(eventKey(message.eventId)))!.reply!;
+        return toolResult({ event_id: message.eventId, state: reply.state === 'sending' && deps.now() - reply.startedAt > 30_000 ? 'unknown' : reply.state, ...(reply.messageId ? { message_id: reply.messageId } : {}) });
+      }
+      default: throw new Fault(-32601, 'Method not found');
+    }
+  }
+
+  app.all('/mcp', async (req, res) => {
+    if (req.headers.origin && !config.origins.includes(req.headers.origin)) { res.sendStatus(403); return; }
+    let principal: Principal;
+    try {
+      const match = /^Bearer (\S+)$/i.exec(req.headers.authorization ?? '');
+      if (!match) throw new Error('Missing token');
+      principal = await deps.authenticate(match[1]!);
+      if (principal.sub !== config.allowedSubject || principal.expiresAt <= deps.now()) throw new Error('Not allowed');
+    } catch {
+      res.set('WWW-Authenticate', `Bearer resource_metadata="${config.publicUrl}/.well-known/oauth-protected-resource", scope="telegram:reply"`).sendStatus(401); return;
+    }
+    if (req.method !== 'POST') { res.set('Allow', 'POST').sendStatus(405); return; }
+    const batch = Array.isArray(req.body);
+    const requests: unknown[] = batch ? req.body : [req.body];
+    if (!requests.length || requests.length > 20) { res.status(400).json({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid request' } }); return; }
+    const responses = [];
+    for (const request of requests) {
+      let id: string | number | null = null;
+      try {
+        const body = object(request);
+        if (body.jsonrpc !== '2.0' || typeof body.method !== 'string' || (body.id !== undefined && typeof body.id !== 'string' && typeof body.id !== 'number')) throw new Fault(-32600, 'Invalid request');
+        if (body.id === undefined) {
+          if (!['notifications/initialized', 'notifications/cancelled'].includes(body.method)) throw new Fault(-32600, 'Requests require an ID');
+          continue;
+        }
+        id = body.id;
+        responses.push({ jsonrpc: '2.0', id, result: await rpc(body.method, body.params === undefined ? {} : object(body.params), principal) });
+      } catch (error) {
+        const fault = error instanceof Fault ? error : new Fault(-32603, 'Internal error');
+        responses.push({ jsonrpc: '2.0', id, error: { code: fault.code, message: fault.message, ...(fault.reason ? { data: { reason: fault.reason } } : {}) } });
+      }
+    }
+    if (!responses.length) { res.status(202).end(); return; }
+    res.json(batch ? responses : responses[0]);
+  });
+
+  app.post('/telegram/webhook', async (req, res) => {
+    if (!equal(req.get('X-Telegram-Bot-Api-Secret-Token') ?? '', config.telegramSecret)) { res.sendStatus(403); return; }
+    try {
+      const update = object(req.body);
+      if (!Number.isSafeInteger(update.update_id) || update.update_id < 0) { res.sendStatus(400); return; }
+      const input = update.message;
+      if (!input || input.chat?.type !== 'private' || String(input.chat?.id) !== config.allowedChat ||
+          String(input.from?.id) !== config.allowedUser || input.from?.is_bot !== false ||
+          typeof input.text !== 'string' || input.text.length === 0 || input.text.length > 4096 ||
+          !Number.isSafeInteger(input.message_id) || input.message_id <= 0 ||
+          !Number.isSafeInteger(input.date) || input.date < 0 ||
+          input.date * 1000 < deps.now() - DAY || input.date * 1000 > deps.now() + 60_000) { res.status(200).json({ ok: true }); return; }
+      const subscription = await deps.store.get<Subscription>('subscription');
+      if (!subscription?.active || subscription.chatId !== config.allowedChat || subscription.owner !== config.allowedSubject || subscription.expiresAt <= deps.now()) { res.status(200).json({ ok: true }); return; }
+      const eventId = `tg_${update.update_id}`;
+      const message = await deps.store.change<Message, Message>(eventKey(eventId), current => {
+        const value: Message = current ?? {
+          eventId, updateId: update.update_id, messageId: input.message_id, chatId: config.allowedChat,
+          userId: config.allowedUser, text: input.text, timestamp: new Date(input.date * 1000).toISOString(),
+          createdAt: deps.now(), subscriptionId: subscription.id, epoch: subscription.epoch, owner: subscription.owner,
+          delivery: 'pending', attempts: 0,
+        };
+        return { value, result: value };
+      });
+      // Commit first, then enqueue, then ACK Telegram. On enqueue failure the
+      // retried update reuses the record and deterministic Cloud Tasks name.
+      if (message.delivery === 'pending') await deps.enqueue(eventId);
+      res.status(200).json({ ok: true });
+    } catch { res.sendStatus(503); }
+  });
+
+  app.post('/tasks/deliver', async (req, res) => {
+    try {
+      const match = /^Bearer (\S+)$/i.exec(req.headers.authorization ?? '');
+      if (!match) throw new Error('No token');
+      await deps.authenticateTask(match[1]!);
+    } catch { res.sendStatus(401); return; }
+    try {
+      const body = object(req.body);
+      exact(body, ['event_id']);
+      if (typeof body.event_id !== 'string') throw new Fault(-32602, 'Invalid event_id');
+      const key = eventKey(body.event_id);
+      const token = randomUUID();
+      const message = await deps.store.change<Message, Message | null>(key, current => {
+        if (!current) throw new Fault(-32602, 'Unknown event');
+        if (current.delivery !== 'pending') return { value: current, result: null };
+        if ((current.leaseUntil ?? 0) > deps.now()) throw new Fault(-32000, 'Delivery in progress');
+        if (current.attempts >= 8 || current.createdAt + DAY <= deps.now()) return { value: { ...current, delivery: 'exhausted' }, result: null };
+        const value: Message = { ...current, attempts: current.attempts + 1, leaseToken: token, leaseUntil: deps.now() + 30_000 };
+        return { value, result: value };
+      });
+      if (!message) { res.sendStatus(204); return; }
+      let state: Message['delivery'] = 'pending';
+      try {
+        const subscription = await deps.store.get<Subscription>('subscription');
+        if (!subscription?.active || subscription.chatId !== message.chatId || message.chatId !== config.allowedChat || message.userId !== config.allowedUser || subscription.owner !== config.allowedSubject || subscription.expiresAt <= deps.now() || subscription.id !== message.subscriptionId || subscription.epoch !== message.epoch) {
+          state = 'stopped';
+        } else {
+          const event = { eventId: message.eventId, name: EVENT, timestamp: message.timestamp, cursor: null, data: {
+            event_id: message.eventId, chat_id: message.chatId, user_id: message.userId,
+            message_id: message.messageId, text: message.text,
+          } };
+          const secret = await deps.sealer.open(subscription.secret, subscription.id);
+          const response = await signedPost(subscription, JSON.stringify(event), message.eventId, secret);
+          if (response.status >= 200 && response.status < 300) state = 'delivered';
+          else if (response.status !== 408 && response.status !== 429 && response.status < 500) state = 'stopped';
+        }
+      } catch { /* Retry through Cloud Tasks, without logging secret-bearing errors. */ }
+      if (state === 'pending' && message.attempts >= 8) state = 'exhausted';
+      await deps.store.change<Message, void>(key, current => ({
+        value: current!.leaseToken === token ? { ...current!, delivery: state, leaseUntil: 0 } : current!, result: undefined,
+      }));
+      res.sendStatus(state === 'pending' ? 503 : 204);
+    } catch (error) { res.sendStatus(error instanceof Fault && error.code === -32602 ? 400 : 503); }
+  });
+  app.use((_req, res) => res.sendStatus(404));
+  app.use((error: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    res.sendStatus(error?.type === 'entity.too.large' ? 413 : error instanceof SyntaxError ? 400 : 500);
+  });
+  return app;
+}

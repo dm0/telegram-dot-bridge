@@ -1,2 +1,2 @@
-# Only for locally checking the Cloud Build configuration; app language is unset.
+# Only for locally checking Cloud Build; the runtime application uses Node.js.
 PyYAML==6.0.3
