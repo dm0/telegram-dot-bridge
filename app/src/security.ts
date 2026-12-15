@@ -2,8 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import https from 'node:https';
 import ipaddr from 'ipaddr.js';
-import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from 'jose';
-import type { Config, CallbackResponse, Principal } from './model.js';
+import type { CallbackResponse } from './model.js';
 
 export const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 export const equal = (a: string, b: string) => timingSafeEqual(Buffer.from(hash(a)), Buffer.from(hash(b)));
@@ -49,18 +48,5 @@ export function callbackTransport(hosts: string[]) {
       request.on('error', reject);
       request.end(body);
     });
-  };
-}
-export function oauthVerifier(config: Config, keys: JWTVerifyGetKey = createRemoteJWKSet(new URL(config.oauthJwks), { timeoutDuration: 5_000 })) {
-  return async (token: string): Promise<Principal> => {
-    const { payload } = await jwtVerify(token, keys, {
-      issuer: config.oauthIssuer, audience: `${config.publicUrl}/mcp`,
-      algorithms: ['RS256', 'ES256'], requiredClaims: ['sub', 'exp', 'iat'],
-    });
-    if (payload.sub !== config.allowedSubject || typeof payload.exp !== 'number' ||
-        typeof payload.scope !== 'string' || !payload.scope.split(' ').includes('telegram:reply')) {
-      throw new Error('Not authorized');
-    }
-    return { sub: payload.sub, expiresAt: payload.exp * 1000 };
   };
 }

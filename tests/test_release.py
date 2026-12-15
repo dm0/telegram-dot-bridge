@@ -28,8 +28,7 @@ class ReleasePipelineTest(unittest.TestCase):
             'GCP_PROJECT_ID': 'test-bridge-123',
             'PUBLIC_URL': 'https://bridge.example',
             'ALLOWED_TELEGRAM_USER_ID': '123', 'ALLOWED_TELEGRAM_CHAT_ID': '123',
-            'ALLOWED_OAUTH_SUB': 'owner', 'OAUTH_ISSUER': 'https://issuer.example/',
-            'OAUTH_JWKS_URI': 'https://issuer.example/jwks',
+            'ALLOWED_IDENTITY_UID': 'owner', 'IDENTITY_PLATFORM_PROJECT_ID': 'test-bridge-123',
             'CALLBACK_ALLOWED_HOSTS': 'callback.example', 'TASKS_LOCATION': 'europe-west1',
             'TASKS_QUEUE': 'bridge-delivery',
             'TASK_CALLER_SERVICE_ACCOUNT': 'bridge-task-caller@test-bridge-123.iam.gserviceaccount.com',
@@ -51,6 +50,7 @@ class ReleasePipelineTest(unittest.TestCase):
             "_STAGE_BUCKET": "test-bridge-123-source",
             "_BOT_TOKEN_SECRET_VERSION": "telegram-bot-token:1",
             "_WEBHOOK_SECRET_VERSION": "telegram-webhook-secret:1",
+            "_IDENTITY_API_KEY_SECRET_VERSION": "identity-platform-api-key:1",
         }
         self.record = self.workspace / "gcloud-calls.jsonl"
         tools_dir = self.workspace / "tools"
@@ -125,7 +125,7 @@ class ReleasePipelineTest(unittest.TestCase):
             "--docker-repository=projects/test-bridge-123/locations/europe-west1/repositories/telegram-dot-bridge",
             "--update-labels=release=v1-2-3,commit=" + "a" * 40,
             "--env-vars-file=deploy/runtime.env.json",
-            "--update-secrets=TELEGRAM_BOT_TOKEN=telegram-bot-token:1,TELEGRAM_WEBHOOK_SECRET=telegram-webhook-secret:1",
+            "--update-secrets=TELEGRAM_BOT_TOKEN=telegram-bot-token:1,TELEGRAM_WEBHOOK_SECRET=telegram-webhook-secret:1,IDENTITY_PLATFORM_API_KEY=identity-platform-api-key:1",
         ]:
             self.assertIn(argument, args)
         self.assertFalse(any("unauthenticated" in arg for arg in args))
@@ -149,7 +149,7 @@ class ReleasePipelineTest(unittest.TestCase):
         self.assert_blocked("validate-release")
 
     def test_requires_each_deployment_parameter(self):
-        required = ["PROJECT_ID", "_REGION", "_RUNTIME", "_ENTRY_POINT", "_RUNTIME_SERVICE_ACCOUNT", "_FUNCTION_BUILD_SERVICE_ACCOUNT", "_STAGE_BUCKET", "_ARTIFACT_REPOSITORY", "_RUNTIME_ENV_FILE", "_BOT_TOKEN_SECRET_VERSION", "_WEBHOOK_SECRET_VERSION"]
+        required = ["PROJECT_ID", "_REGION", "_RUNTIME", "_ENTRY_POINT", "_RUNTIME_SERVICE_ACCOUNT", "_FUNCTION_BUILD_SERVICE_ACCOUNT", "_STAGE_BUCKET", "_ARTIFACT_REPOSITORY", "_RUNTIME_ENV_FILE", "_BOT_TOKEN_SECRET_VERSION", "_WEBHOOK_SECRET_VERSION", "_IDENTITY_API_KEY_SECRET_VERSION"]
         for key in required:
             with self.subTest(key=key):
                 original = self.values[key]
@@ -198,6 +198,19 @@ class ReleasePipelineTest(unittest.TestCase):
         step, result = self.run_pipeline()
         self.assertEqual(step, "deploy-function")
         self.assertEqual(result.returncode, 7)
+
+    def test_identity_platform_settings_require_origin_and_no_inline_credentials(self):
+        invalid = [
+            {'PUBLIC_URL': 'https://region-project.cloudfunctions.net/function'},
+            {'IDENTITY_PLATFORM_API_KEY': 'must-never-be-committed'},
+            {'OAUTH_ISSUER': 'https://old-provider.example'},
+            {'ALLOWED_IDENTITY_UID': ''},
+            {'MCP_OAUTH_CLIENTS': '[{"id":"public","name":"Public","redirectUris":["https://client.example/callback"],"secret":"inline"}]'},
+        ]
+        for change in invalid:
+            with self.subTest(settings=list(change)):
+                self.runtime_file.write_text(json.dumps({**self.runtime_settings, **change}))
+                self.assert_blocked('validate-release')
 
 
 if __name__ == "__main__":

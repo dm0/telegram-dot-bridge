@@ -11,16 +11,16 @@ import type { Config, Dependencies, Message, Store, Subscription } from '../src/
 class TestStore implements Store {
   values = new Map<string, unknown>();
   async get<T>(key: string) { return structuredClone(this.values.get(key)) as T | undefined; }
-  async change<T, R>(key: string, fn: (value: T | undefined) => { value: T; result: R }) {
+  async change<T, R>(key: string, fn: (value: T | undefined) => { value: T | undefined; result: R }) {
     const changed = fn(structuredClone(this.values.get(key)) as T | undefined);
-    this.values.set(key, structuredClone(changed.value));
+    if (changed.value !== undefined) this.values.set(key, structuredClone(changed.value));
     return changed.result;
   }
 }
 const config: Config = {
   publicUrl: 'https://bridge.example', allowedUser: '123', allowedChat: '123',
   allowedSubject: 'owner', telegramSecret: 'test-telegram-secret',
-  oauthIssuer: 'https://issuer.example/', oauthJwks: 'https://issuer.example/jwks',
+  identityProject: 'test-bridge', identityApiKey: 'test-key', oauthClients: [],
   callbackHosts: ['callback.example'], origins: ['https://chatgpt.com'],
 };
 const servers: Server[] = [];
@@ -51,6 +51,7 @@ async function fixture() {
     sealer: { async seal(value, context) { return Buffer.from(`${context}\0${value}`).toString('base64'); },
       async open(value, context) { const result = Buffer.from(value, 'base64').toString(); assert.ok(result.startsWith(context + '\0')); return result.slice(context.length + 1); } },
     async authenticate(token) { if (token !== 'owner-token') throw new Error('Bad token'); return { sub: 'owner', expiresAt: now + 3_600_000 }; },
+    async checkSubscription() { return true; },
     async authenticateTask(token) { if (token !== 'task-token') throw new Error('Bad token'); },
     async enqueue(eventId) { queue.add(eventId); },
     async sendTelegram(chat, message, text) { replies.push({ chat, message, text }); return 900; },
@@ -249,7 +250,7 @@ test('crash after Telegram send but before persisting receipt cannot send again'
   const f = await fixture(); await f.subscribe(); await f.telegram();
   const change = f.store.change.bind(f.store);
   let simulateFailure = true;
-  f.store.change = async <T, R>(key: string, fn: (value: T | undefined) => { value: T; result: R }) => change<T, R>(key, current => {
+  f.store.change = async <T, R>(key: string, fn: (value: T | undefined) => { value: T | undefined; result: R }) => change<T, R>(key, current => {
     const changed = fn(current);
     if (simulateFailure && (changed.value as unknown as Message).reply?.state === 'sent') {
       simulateFailure = false;

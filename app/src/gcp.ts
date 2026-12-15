@@ -2,7 +2,12 @@ import { Firestore } from '@google-cloud/firestore';
 import { CloudTasksClient } from '@google-cloud/tasks';
 import { KeyManagementServiceClient } from '@google-cloud/kms';
 import { OAuth2Client } from 'google-auth-library';
-import { callbackTransport, hash, oauthVerifier } from './security.js';
+import { getApps, initializeApp } from 'firebase-admin/app';
+import { getAuth } from 'firebase-admin/auth';
+import { callbackTransport, hash } from './security.js';
+import { googleIdentity } from './auth/google.js';
+import { oauthServer } from './auth/server.js';
+import { registeredClients } from './auth/clients.js';
 import type { Config, Dependencies, Store } from './model.js';
 
 export const required = (name: string) => {
@@ -18,6 +23,7 @@ function httpsUrl(name: string) {
 }
 export function readConfig(): Config {
   const publicUrl = httpsUrl('PUBLIC_URL').replace(/\/$/, '');
+  if (new URL(publicUrl).origin !== publicUrl) throw new Error('PUBLIC_URL must be a canonical HTTPS origin for OAuth discovery');
   const allowedUser = required('ALLOWED_TELEGRAM_USER_ID');
   const allowedChat = required('ALLOWED_TELEGRAM_CHAT_ID');
   const telegramSecret = required('TELEGRAM_WEBHOOK_SECRET');
@@ -27,8 +33,9 @@ export function readConfig(): Config {
       !callbackHosts.length || callbackHosts.some(host => !/^[a-z0-9.-]+$/.test(host) || !host.includes('.') || host.includes('..'))) throw new Error('Invalid allowlist or webhook secret');
   return {
     publicUrl, allowedUser, allowedChat, telegramSecret, callbackHosts,
-    allowedSubject: required('ALLOWED_OAUTH_SUB'), oauthIssuer: httpsUrl('OAUTH_ISSUER'),
-    oauthJwks: httpsUrl('OAUTH_JWKS_URI'),
+    allowedSubject: required('ALLOWED_IDENTITY_UID'), identityProject: required('IDENTITY_PLATFORM_PROJECT_ID'),
+    identityApiKey: required('IDENTITY_PLATFORM_API_KEY'),
+    oauthClients: registeredClients(JSON.parse(process.env.MCP_OAUTH_CLIENTS ?? '[]')),
     origins: (process.env.MCP_ALLOWED_ORIGINS ?? 'https://chatgpt.com').split(','),
   };
 }
@@ -39,12 +46,16 @@ export class FirestoreStore implements Store {
     const snapshot = await this.db.collection(this.collection).doc(key).get();
     return snapshot.exists ? snapshot.data() as T : undefined;
   }
-  async change<T, R>(key: string, fn: (value: T | undefined) => { value: T; result: R }): Promise<R> {
+  async change<T, R>(key: string, fn: (value: T | undefined) => { value: T | undefined; result: R }): Promise<R> {
     const reference = this.db.collection(this.collection).doc(key);
     return this.db.runTransaction(async transaction => {
       const snapshot = await transaction.get(reference);
       const { value, result } = fn(snapshot.exists ? snapshot.data() as T : undefined);
-      transaction.set(reference, JSON.parse(JSON.stringify(value)));
+      if (value !== undefined) {
+        const data = JSON.parse(JSON.stringify(value));
+        if (key.startsWith('oauth:')) data.deleteAfter = new Date(data.expiresAt);
+        transaction.set(reference, data);
+      }
       return result;
     });
   }
@@ -65,21 +76,27 @@ export function productionDependencies(config: Config): Dependencies {
   const kms = new KeyManagementServiceClient();
   const auth = new OAuth2Client();
   const queue = tasks.queuePath(project, region, queueId);
-  return {
-    store: new FirestoreStore(db, collection),
-    sealer: {
-      async seal(value, context) {
-        const [response] = await kms.encrypt({ name: kmsKey, plaintext: Buffer.from(value), additionalAuthenticatedData: Buffer.from(context) });
-        if (!response.ciphertext) throw new Error('Encryption failed');
-        return Buffer.from(response.ciphertext as Uint8Array).toString('base64');
-      },
-      async open(value, context) {
-        const [response] = await kms.decrypt({ name: kmsKey, ciphertext: Buffer.from(value, 'base64'), additionalAuthenticatedData: Buffer.from(context) });
-        if (!response.plaintext) throw new Error('Decryption failed');
-        return Buffer.from(response.plaintext as Uint8Array).toString();
-      },
+  const state = new FirestoreStore(db, collection);
+  const sealer: Dependencies['sealer'] = {
+    async seal(value, context) {
+      const [response] = await kms.encrypt({ name: kmsKey, plaintext: Buffer.from(value), additionalAuthenticatedData: Buffer.from(context) });
+      if (!response.ciphertext) throw new Error('Encryption failed');
+      return Buffer.from(response.ciphertext as Uint8Array).toString('base64');
     },
-    authenticate: oauthVerifier(config),
+    async open(value, context) {
+      const [response] = await kms.decrypt({ name: kmsKey, ciphertext: Buffer.from(value, 'base64'), additionalAuthenticatedData: Buffer.from(context) });
+      if (!response.plaintext) throw new Error('Decryption failed');
+      return Buffer.from(response.plaintext as Uint8Array).toString();
+    },
+  };
+  if (process.env.FIREBASE_AUTH_EMULATOR_HOST) throw new Error('Identity emulator is not permitted in production');
+  const firebase = getApps().find(app => app.name === 'bridge-identity') ?? initializeApp({ projectId: config.identityProject }, 'bridge-identity');
+  const oauth = oauthServer(config, { store: state, sealer, now: Date.now, identity: googleIdentity(config, getAuth(firebase)) });
+  return {
+    store: state, sealer,
+    authenticate: oauth.authenticate,
+    checkSubscription: oauth.checkSubscription,
+    mountOAuth: oauth.mount,
     async authenticateTask(token) {
       const ticket = await auth.verifyIdToken({ idToken: token, audience: config.publicUrl });
       const claims = ticket.getPayload();

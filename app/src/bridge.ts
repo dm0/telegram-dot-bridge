@@ -34,10 +34,11 @@ export function createApp(config: Config, deps: Dependencies) {
     next();
   });
   app.use(express.json({ limit: '256kb', strict: true }));
+  deps.mountOAuth?.(app);
   app.get('/healthz', (_req, res) => res.json({ ok: true }));
   for (const path of ['/.well-known/oauth-protected-resource', '/.well-known/oauth-protected-resource/mcp']) {
-    app.get(path, (_req, res) => res.json({
-      resource: `${config.publicUrl}/mcp`, authorization_servers: [config.oauthIssuer],
+    app.get(path, (_req, res) => res.set('Access-Control-Allow-Origin', '*').json({
+      resource: `${config.publicUrl}/mcp`, authorization_servers: [config.publicUrl],
       scopes_supported: ['telegram:reply'], bearer_methods_supported: ['header'],
     }));
   }
@@ -80,6 +81,7 @@ export function createApp(config: Config, deps: Dependencies) {
     const candidate: Subscription = {
       id, epoch: randomUUID(), owner: principal.sub, chatId: args.chat_id, url: delivery.url, secret,
       expiresAt, verifiedUntil: now + 300_000, active: true,
+      ...(principal.grantId ? { grantId: principal.grantId } : {}),
     };
     // Cache only successful verification, scoped to this principal and exact URL.
     if (!(existing?.active && existing.id === id && existing.verifiedUntil > now)) {
@@ -112,7 +114,8 @@ export function createApp(config: Config, deps: Dependencies) {
     const subscription = await deps.store.get<Subscription>('subscription');
     if (!message || message.owner !== principal.sub || message.chatId !== config.allowedChat || message.userId !== config.allowedUser || message.createdAt + DAY < deps.now() ||
         !subscription?.active || subscription.owner !== config.allowedSubject || subscription.expiresAt <= deps.now() ||
-        subscription.chatId !== message.chatId || message.subscriptionId !== subscription.id || message.epoch !== subscription.epoch) throw new Fault(-32602, 'Event unavailable');
+        subscription.chatId !== message.chatId || message.subscriptionId !== subscription.id || message.epoch !== subscription.epoch ||
+        (subscription.grantId && subscription.grantId !== principal.grantId) || !await deps.checkSubscription(subscription)) throw new Fault(-32602, 'Event unavailable');
     return message;
   }
 
@@ -151,11 +154,13 @@ export function createApp(config: Config, deps: Dependencies) {
         { name: 'get_message', description: 'Read an authorized Telegram message by its event ID.',
           inputSchema: { type: 'object', properties: { event_id: idSchema }, required: ['event_id'], additionalProperties: false },
           annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-          securitySchemes: [{ type: 'oauth2', scopes: ['telegram:reply'] }] },
+          securitySchemes: [{ type: 'oauth2', scopes: ['telegram:reply'] }],
+          _meta: { securitySchemes: [{ type: 'oauth2', scopes: ['telegram:reply'] }] } },
         { name: 'send_reply', description: 'Send one text reply to the private chat bound to a Telegram event. Repeated calls never send a second reply; unknown means delivery could not be confirmed.',
           inputSchema: { type: 'object', properties: { event_id: idSchema, text: { type: 'string', minLength: 1, maxLength: 4096 } }, required: ['event_id', 'text'], additionalProperties: false },
           annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
-          securitySchemes: [{ type: 'oauth2', scopes: ['telegram:reply'] }] },
+          securitySchemes: [{ type: 'oauth2', scopes: ['telegram:reply'] }],
+          _meta: { securitySchemes: [{ type: 'oauth2', scopes: ['telegram:reply'] }] } },
       ] };
       case 'tools/call': {
         exact(params, ['name', 'arguments', '_meta']);
@@ -244,7 +249,7 @@ export function createApp(config: Config, deps: Dependencies) {
           !Number.isSafeInteger(input.date) || input.date < 0 ||
           input.date * 1000 < deps.now() - DAY || input.date * 1000 > deps.now() + 60_000) { res.status(200).json({ ok: true }); return; }
       const subscription = await deps.store.get<Subscription>('subscription');
-      if (!subscription?.active || subscription.chatId !== config.allowedChat || subscription.owner !== config.allowedSubject || subscription.expiresAt <= deps.now()) { res.status(200).json({ ok: true }); return; }
+      if (!subscription?.active || subscription.chatId !== config.allowedChat || subscription.owner !== config.allowedSubject || subscription.expiresAt <= deps.now() || !await deps.checkSubscription(subscription)) { res.status(200).json({ ok: true }); return; }
       const eventId = `tg_${update.update_id}`;
       const message = await deps.store.change<Message, Message>(eventKey(eventId), current => {
         const value: Message = current ?? {
@@ -286,7 +291,7 @@ export function createApp(config: Config, deps: Dependencies) {
       let state: Message['delivery'] = 'pending';
       try {
         const subscription = await deps.store.get<Subscription>('subscription');
-        if (!subscription?.active || subscription.chatId !== message.chatId || message.chatId !== config.allowedChat || message.userId !== config.allowedUser || subscription.owner !== config.allowedSubject || subscription.expiresAt <= deps.now() || subscription.id !== message.subscriptionId || subscription.epoch !== message.epoch) {
+        if (!subscription?.active || subscription.chatId !== message.chatId || message.chatId !== config.allowedChat || message.userId !== config.allowedUser || subscription.owner !== config.allowedSubject || subscription.expiresAt <= deps.now() || subscription.id !== message.subscriptionId || subscription.epoch !== message.epoch || !await deps.checkSubscription(subscription)) {
           state = 'stopped';
         } else {
           const event = { eventId: message.eventId, name: EVENT, timestamp: message.timestamp, cursor: null, data: {

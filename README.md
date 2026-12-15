@@ -14,12 +14,21 @@ Tasks и инструмент `send_reply`. Состояние хранится 
 Реальный фоновой запуск конкретного Dot пока не проверен: для этого нужны GCP,
 OAuth-подключение, плагин и явный тестовый релиз.
 
+Аутентификация повторяет схему
+[Aqualyze, commit c5f0fd3](https://github.com/dm0/aqualyze/tree/c5f0fd37bf363c57173851c05ba4b96ec54a3fd5/server/auth):
+Google sign-in через Identity Platform → проверка ID token сервером → согласие
+пользователя → отдельные opaque MCP access/refresh tokens. Код Aqualyze не изменяется.
+
 | Endpoint | Назначение |
 | --- | --- |
 | `GET /healthz` | Liveness; не подтверждает доступ к облачным ресурсам |
 | `POST /telegram/webhook` | Telegram, с проверкой webhook secret и двух ID |
 | `POST /mcp` | JSON-RPC, только авторизованный OAuth subject |
 | `GET /.well-known/oauth-protected-resource` | Discovery OAuth resource server |
+| `GET /.well-known/oauth-authorization-server` | Discovery встроенного OAuth authorization server |
+| `GET /authorize`, `POST /token` | PKCE authorization code / refresh |
+| `GET /oauth/google/callback` | Возврат из Google через Identity Platform |
+| `GET/POST /oauth/consent` | Явное согласие на чтение лички и ответы |
 | `POST /tasks/deliver` | Доставка события, только OIDC task-caller |
 
 Одна установка сервера обслуживает одного бота, одну личку и один активный callback
@@ -192,6 +201,7 @@ projects/PROJECT_ID/locations/REGION/connections/CONNECTION/repositories/REPOSIT
 | `_RUNTIME_ENV_FILE` | `deploy/runtime.env.json` — заполненный и закоммиченный конфиг |
 | `_BOT_TOKEN_SECRET_VERSION` | Например, `telegram-bot-token:1`; только числовая версия |
 | `_WEBHOOK_SECRET_VERSION` | Например, `telegram-webhook-secret:1`; только числовая версия |
+| `_IDENTITY_API_KEY_SECRET_VERSION` | Например, `identity-platform-api-key:1`; только числовая версия |
 
 `PROJECT_ID`, `TAG_NAME` и `COMMIT_SHA` передаёт Cloud Build. Деплой явно использует
 проект самой сборки. Обязательные пустые значения останавливают релиз. Секреты
@@ -242,28 +252,81 @@ Google Cloud Tasks service agent с `roles/cloudtasks.serviceAgent`; в новы
 не более восьми попыток отправки одного MCP события.
 [HTTP-задачи Cloud Tasks](https://docs.cloud.google.com/tasks/docs/creating-http-target-tasks).
 
-## OAuth и подключение к Dot
+## Identity Platform и OAuth
 
-Сервер — OAuth resource server, а не authorization server. Нужен внешний провайдер,
-совместимый с OAuth authorization code + PKCE S256 и MCP resource parameter.
-Выбор провайдера пока открыт; его аккаунт и ресурсы автоматически не создаются.
+Используется Google Cloud Identity Platform с Google provider. Сам мост реализует
+OAuth authorization server для MCP: Identity Platform ID token не подходит в
+качестве access token ChatGPT, и напрямую `/mcp` его не принимает.
+Внешний OAuth-провайдер и отдельный сервер авторизации больше не нужны.
 
-Настройте issuer discovery, authorization/token endpoints и JWKS. Используйте
-предварительно зарегистрированный OAuth client либо поддерживаемые CIMD/DCR.
-Redirect URI скопируйте из формы подключения ChatGPT; не угадывайте его.
-Токен должен быть JWT с RS256/ES256, правильными `iss`, `sub`, `iat`, `exp`,
-`aud=PUBLIC_URL/mcp` и scope `telegram:reply`. Настройте refresh tokens для
-продолжительных фоновых запусков. Сервер не принимает ID token вместо access token,
-не выдает токены и не хранит клиентский secret провайдера.
-[Требования аутентификации ChatGPT](https://developers.openai.com/plugins/build/auth).
+1. Выберите проект Identity Platform и включите в нём Identity Platform / Identity
+   Toolkit API. Обычно это проект самого моста; другой проект укажите явно.
+   Конфигурация и аккаунты Aqualyze не используются автоматически.
+2. В Identity Platform включите provider **Google**, укажите support email и
+   добавьте hostname из `PUBLIC_URL` в **Authorized domains**.
+3. В Google Auth Platform настройте consent screen/audience. Для режима Testing
+   добавьте свой Google account как test user. Создайте OAuth client типа
+   **Web application**, разрешите **точный** Google callback:
+   `PUBLIC_URL/oauth/google/callback`. Укажите этот Google client в настройках
+   Google provider Identity Platform. Его client secret остаётся в GCP provider
+   settings и не нужен в коде моста.
+4. Возьмите project API key для Identity Toolkit и сохраните его в Secret Manager
+   как `identity-platform-api-key`. Если API restrictions включены, разрешите
+   `identitytoolkit.googleapis.com`. Для этого серверного CODE_FLOW нельзя
+   ограничивать ключ только браузерными HTTP referrers.
+5. Зарегистрируйте свой Google account в выбранном Identity Platform project
+   через официальный клиентский пример Google sign-in из руководства ниже, либо
+   используйте уже связанный Google account в этом проекте. Обычный **Add user**
+   с email/password не связывает Google provider. В **Users** скопируйте UID в
+   `ALLOWED_IDENTITY_UID`, а ID проекта — в `IDENTITY_PLATFORM_PROJECT_ID`.
+   UID нельзя заменять Google email или произвольным subject из другого проекта.
+   Сервер разрешает только этот UID, verified email и provider `google.com`;
+   tenants и вход по паролю не поддерживаются. `signInWithIdp` вызывается с
+   `autoCreate: false`, поэтому OAuth flow моста не регистрирует новых пользователей.
+6. Выдайте runtime service account право чтения пользователя в выбранном проекте:
 
-В конфиге укажите точный `ALLOWED_OAUTH_SUB`. После первого релиза подключите
+```bash
+export BRIDGE_IDENTITY_PROJECT='<выбранный-identity-platform-project-id>'
+gcloud services enable identitytoolkit.googleapis.com --project="$BRIDGE_IDENTITY_PROJECT"
+gcloud projects add-iam-policy-binding "$BRIDGE_IDENTITY_PROJECT" \
+  --member="serviceAccount:$BRIDGE_RUNTIME_SA" --role=roles/firebaseauth.viewer
+```
+
+У Identity Platform и собственного MCP OAuth два разных callback: Google возвращает
+пользователя в `/oauth/google/callback`, а MCP-клиент получает code на своём
+зарегистрированном redirect URI. Не смешивайте эти регистрации.
+[Google provider](https://docs.cloud.google.com/identity-platform/docs/web/google),
+[CODE_FLOW](https://docs.cloud.google.com/identity-platform/docs/reference/rest/v1/accounts/createAuthUri).
+
+### Подключение ChatGPT / Dot
+
+После первого релиза подключите
 `PUBLIC_URL/mcp` через **Add custom MCP server** с OAuth к тому же аккаунту/пространству,
 в котором находится нужный Dot. Проверьте обнаружение `get_message`, `send_reply`
 и `telegram.message.received`. В политике плагина должны быть разрешены фоновые
 ответы через `send_reply`; наличие инструмента в обычном чате этого не доказывает.
 Сервер поддерживает Streamable HTTP через `initialize`; MCP 2.0 discovery здесь
 не реализован.
+
+Выберите **CIMD**, если форма предлагает выбор. Client ID и Client Secret оставьте
+пустыми: мост получает публичный документ `https://chatgpt.com/oauth/client.json`,
+проверяет его и использует точный redirect URI из документа. Произвольные URL
+клиентских документов не загружаются; редиректы запрещены. Срок кэша — пять минут.
+OAuth discovery объявляет `none`, PKCE S256, `iss` и scope `telegram:reply`.
+[Требования OpenAI](https://developers.openai.com/plugins/build/auth).
+
+Если нужен предварительно зарегистрированный **public** client, задайте строку
+JSON в необязательной env variable `MCP_OAUTH_CLIENTS`, например:
+
+```json
+[{"id":"bridge-chatgpt","name":"ChatGPT","redirectUris":["https://chatgpt.com/connector_platform_oauth_redirect"]}]
+```
+
+Точный redirect URI скопируйте из формы подключения. Этот JSON не содержит secret;
+поместите его строкой в `deploy/runtime.env.json`. Confidential clients, DCR,
+`private_key_jwt` и Codex loopback callbacks здесь не реализованы.
+После выбора Google account появляется отдельный экран согласия на чтение лички,
+ответы и фоновую работу. Без нажатия «Разрешить» OAuth code не выдаётся.
 
 После подключения дайте нужному Dot инструкцию, например:
 
@@ -287,7 +350,7 @@ loopback, link-local и другие non-public IP запрещены; реди�
 ## Секреты и runtime config
 
 ```bash
-for bridge_secret in telegram-bot-token telegram-webhook-secret; do
+for bridge_secret in telegram-bot-token telegram-webhook-secret identity-platform-api-key; do
   gcloud secrets create "$bridge_secret" --project="$BRIDGE_PROJECT" --replication-policy=automatic
   gcloud secrets add-iam-policy-binding "$bridge_secret" --project="$BRIDGE_PROJECT" \
     --member="serviceAccount:$BRIDGE_RUNTIME_SA" --role=roles/secretmanager.secretAccessor
@@ -302,16 +365,65 @@ substitutions триггера. Build-аккаунтам содержимое с
 Скопируйте `deploy/runtime.env.example.json` в `deploy/runtime.env.json`, заполните
 все поля и **закоммитьте** файл: Cloud Build читает его из тега. Он содержит только
 несекретные настройки; значения токенов в нём запрещены проверкой CI.
-`PUBLIC_URL` может быть стабильным Cloud Functions URL
-`https://REGION-PROJECT_ID.cloudfunctions.net/FUNCTION_NAME`, что позволяет настроить
-его до первого деплоя. После деплоя сверьте адрес с описанием функции. При собственном
-домене используйте его, согласовав audience с OAuth-провайдером.
+`PUBLIC_URL` должен быть корневым HTTPS origin без пути: он используется как OAuth
+issuer. URL `cloudfunctions.net/FUNCTION_NAME` для OAuth discovery не подходит.
+Используйте Cloud Run URL функции или собственный HTTPS-домен. Для короткого имени
+сервиса Cloud Run имеет предсказуемый URL, доступный до первого деплоя:
+
+```bash
+gcloud projects describe "$BRIDGE_PROJECT" --format='value(projectNumber)'
+# https://SERVICE_NAME-PROJECT_NUMBER.REGION.run.app
+```
+
+Для выбранного короткого имени функции ожидается сервис `telegram-dot-bridge`.
+После первого private deploy обязательно сверьте `serviceConfig.service` и URL
+сервиса. Для детерминированного URL сегмент `SERVICE_NAME-PROJECT_NUMBER` не должен
+превышать 63 символа; при других именах используйте подтверждённый адрес или домен.
+[Формат Cloud Run URL](https://docs.cloud.google.com/run/docs/triggering/https-request).
 Не заменяйте отсутствующие значения примерами: сборка отклоняет placeholders.
 
-Привязки двух Secret Manager versions задаёт `ci/release.sh`. Прочие env variables
+Привязки трёх Secret Manager versions задаёт `ci/release.sh`. Прочие env variables
 при деплое заменяются содержимым JSON. Ротация Telegram секретов требует изменения
 версий в триггере и отдельного релиза. При ротации webhook secret согласованно
 обновите Telegram `setWebhook`.
+
+Прежние `OAUTH_ISSUER`, `OAUTH_JWKS_URI`, `ALLOWED_OAUTH_SUB` удалены из конфига;
+их заменяют Identity Platform project/UID и Secret Manager reference для API key.
+До этой смены рабочие релизы и реальные подписки не создавались.
+
+### Сроки и отзыв OAuth-доступа
+
+Cookie входа `Secure`, `HttpOnly`, `SameSite=Lax` живёт десять минут. Google state
+привязан к cookie и погашается один раз. Consent POST проверяет Origin и CSRF.
+Code живёт две минуты и атомарно погашается с проверкой client, redirect URI,
+issuer, resource и PKCE. Access token живёт десять минут; grant и refresh — 30 дней
+без продления общего срока. Refresh token ротируется при использовании.
+
+Подтверждённый replay старого refresh token отзывает семью, включая access tokens
+и её MCP-подписку. Для защиты от поддельного replay MAC старого поколения проверяется
+до отзыва. Seed семьи и Identity Toolkit session ID зашифрованы KMS; access/code/cookie
+хранятся только в виде хэшей. Вся семья хранится в одном документе Firestore, поэтому
+код и refresh невозможно успешно погасить дважды при конкурентных запросах.
+Одновременно сохраняются максимум 32 действующих access tokens на grant; слишком
+частый refresh отклоняется. Успешная проверка MCP-токенов не кэшируется в процессе.
+
+Firebase Admin SDK проверяет подпись, project issuer/audience и отзыв Google ID
+token при входе. При согласии и каждом refresh повторно проверяются disabled/status
+пользователя и `tokensValidAfterTime`. Отзыв Google sessions/disable блокирует refresh;
+ранее выданный access token и подписка истекают максимум через десять минут.
+Для немедленного отзыва администратор может удалить grant-документ `oauth:…`:
+следующий MCP-вызов и отправка события не пройдут проверку.
+
+Документы `oauth:…` используют поле Firestore timestamp `deleteAfter`. Можно
+включить TTL для этого поля в collection `telegram_dot_bridge`: это затронет
+только OAuth-документы, где поле задано. Проверки срока не зависят от задержки TTL.
+Общий TTL для числового `expiresAt` подписки задавать нельзя.
+
+Перед настоящим входом настройте Log Router exclusion для Cloud Run request logs
+на путях `/authorize`, `/oauth/*` и `/token`: стандартный HTTP request log GCP может
+сохранять URL с одноразовым Google code/state. Приложение не логирует URL, query,
+cookie, bodies или токены. Exclusion должен охватывать все sinks, сохраняющие эти
+request logs, включая `_Default`; application logs оставьте включёнными.
 
 ## Состояние и гарантии доставки
 
@@ -420,7 +532,7 @@ npm start
 Python-тесты читают настоящий `cloudbuild.yaml` и исполняют его entry points с
 подменённым `gcloud`. Node-тесты проходят HTTP-вход сервера: webhook → подписанное
 событие → mock Dot → `send_reply`, с подменёнными облачными адаптерами. Также
-проверяются реальные подписанные OAuth JWT, параллельные ответы, отказ callback,
+проверяются полный HTTP OAuth flow с mock Identity Platform, параллельные ответы, отказ callback,
 повторы, отзыв/истечение подписки, ошибка очереди и неопределённый ответ Telegram.
 В тестовом процессе новый экземпляр приложения использует то же хранилище; это
 проверяет независимость от памяти экземпляра, но не заменяет тест Firestore в GCP.
@@ -428,9 +540,25 @@ Python-тесты читают настоящий `cloudbuild.yaml` и испо�
 `npm start` запускает Functions Framework на порту 3000. Без облачной конфигурации
 `/healthz` отвечает 200, остальные рабочие маршруты — 503. Тестовые адаптеры не
 включаются переменной окружения: production всегда использует OAuth, Firestore,
-KMS и Cloud Tasks. Реальные IAM, Cloud Build, OAuth login/refresh и «пинг → ответ»
+KMS и Cloud Tasks. Identity Platform SDK в тестах подменён; настоящая проверка Google
+подписи/отзыва, IAM, Cloud Build, OAuth login/refresh и «пинг → ответ»
 через конкретный Dot требуют отдельной проверки после явного релиза.
 
 В `package.json` закреплён override `cloudevents → uuid@11.1.1`: он сохраняет
 используемый CloudEvents API `v4` и устраняет известную уязвимость старого uuid.
 Smoke-test Functions Framework проверяет загрузку этой зависимости.
+
+Для проверки настоящих Firestore transactions запустите локальный Firestore
+Emulator (Java 21+) на `127.0.0.1:8686` с тестовым project ID
+`demo-telegram-dot-bridge`, затем в `app/` выполните:
+
+```bash
+FIRESTORE_EMULATOR_HOST=127.0.0.1:8686 npm test
+```
+
+Интеграционный тест использует два независимых Firestore client/store, одновременно
+погашает один code и ротирует один refresh, затем проверяет отзыв семьи и timestamp
+TTL. Данные создаются в случайной тестовой collection и удаляются после теста.
+Без этой переменной только интеграционный тест пропускается; живой GCP project
+он никогда не использует. Здесь проверено с официальным `cloud-firestore-emulator`
+v1.22.0 (SHA-256 `9b6498b7f62714d67f48f59b3818883cd682dbcd46b9f59511de81c97bb5166c`).
