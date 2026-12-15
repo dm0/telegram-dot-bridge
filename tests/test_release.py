@@ -1,0 +1,172 @@
+"""Exercise the committed Cloud Build entry points; never contact GCP."""
+
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+import yaml
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class ReleasePipelineTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.workspace = Path(self.temp.name)
+        shutil.copytree(ROOT / "ci", self.workspace / "ci")
+        (self.workspace / "app").mkdir()
+        (self.workspace / "app/.gcloudignore").write_text(".env\n*.key\n")
+        self.config = yaml.safe_load((ROOT / "cloudbuild.yaml").read_text())
+        self.values = {
+            **self.config["substitutions"],
+            "TAG_NAME": "v1.2.3",
+            "COMMIT_SHA": "a" * 40,
+            "PROJECT_ID": "test-bridge-123",
+            "_REGION": "europe-west1",
+            "_RUNTIME": "python313",
+            "_ENTRY_POINT": "bridge",
+            "_RUNTIME_SERVICE_ACCOUNT": "bridge-runtime@test-bridge-123.iam.gserviceaccount.com",
+            "_FUNCTION_BUILD_SERVICE_ACCOUNT": "bridge-build@test-bridge-123.iam.gserviceaccount.com",
+            "_STAGE_BUCKET": "test-bridge-123-source",
+        }
+        self.record = self.workspace / "gcloud-calls.jsonl"
+        tools_dir = self.workspace / "tools"
+        tools_dir.mkdir()
+        fake_gcloud = tools_dir / "gcloud"
+        fake_gcloud.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "with open(os.environ['TEST_GCLOUD_RECORD'], 'a') as f:\n"
+            "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "sys.exit(int(os.environ.get('TEST_GCLOUD_EXIT', '0')))\n"
+        )
+        fake_gcloud.chmod(0o755)
+        self.process_env = {
+            **os.environ,
+            "PATH": str(tools_dir) + os.pathsep + os.environ["PATH"],
+            "TEST_GCLOUD_RECORD": str(self.record),
+        }
+
+    def substitute(self, value):
+        return re.sub(
+            r"\$\{([A-Z_][A-Z_0-9]*)\}|\$([A-Z_][A-Z_0-9]*)",
+            lambda match: self.values[match[1] or match[2]],
+            value,
+        )
+
+    def run_pipeline(self, *, real_guard=False):
+        if not real_guard:
+            # Fixture for an implemented app's successful test/build script.
+            (self.workspace / "ci/verify-app.sh").write_text("exit 0\n")
+        completed = []
+        for step in self.config["steps"]:
+            self.assertTrue(set(step.get("waitFor", [])) <= set(completed))
+            env = dict(self.process_env)
+            for entry in step.get("env", []):
+                key, value = entry.split("=", 1)
+                env[key] = self.substitute(value)
+            result = subprocess.run(
+                [step["entrypoint"], *step["args"]],
+                cwd=self.workspace,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if result.returncode:
+                return step["id"], result
+            completed.append(step["id"])
+        return "complete", result
+
+    def assert_blocked(self, expected_step):
+        step, result = self.run_pipeline()
+        self.assertEqual(step, expected_step, result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.record.exists(), "Deployment must not be attempted")
+
+    def test_release_deploys_tagged_source_with_explicit_identities(self):
+        step, result = self.run_pipeline()
+        self.assertEqual(step, "complete", result.stderr)
+        calls = [json.loads(line) for line in self.record.read_text().splitlines()]
+        self.assertEqual(len(calls), 1)
+        args = calls[0]
+        for argument in [
+            "--project=test-bridge-123", "--region=europe-west1", "--source=app",
+            "--gen2", "--trigger-http", "--min-instances=0", "--max-instances=2",
+            "--runtime=python313", "--entry-point=bridge",
+            "--service-account=bridge-runtime@test-bridge-123.iam.gserviceaccount.com",
+            "--build-service-account=projects/test-bridge-123/serviceAccounts/bridge-build@test-bridge-123.iam.gserviceaccount.com",
+            "--stage-bucket=test-bridge-123-source",
+            "--docker-repository=projects/test-bridge-123/locations/europe-west1/repositories/telegram-dot-bridge",
+            "--update-labels=release=v1-2-3,commit=" + "a" * 40,
+        ]:
+            self.assertIn(argument, args)
+        self.assertFalse(any("secret" in arg or "env-vars" in arg or "unauthenticated" in arg for arg in args))
+
+    def test_rejects_non_release_tags_and_shell_input(self):
+        for tag in ["", "main", "1.2.3", "v1.2", "v1.2.3-rc1", "v1.2.3+build", "v01.2.3", "v1.2.3\n", 'v1.2.3; touch injected']:
+            with self.subTest(tag=tag):
+                self.values["TAG_NAME"] = tag
+                self.assert_blocked("validate-release")
+        self.assertFalse((self.workspace / "injected").exists())
+
+    def test_accepts_zero_and_multi_digit_versions(self):
+        for tag in ["v0.0.0", "v0.1.0", "v10.22.333"]:
+            with self.subTest(tag=tag):
+                self.values["TAG_NAME"] = tag
+                step, result = self.run_pipeline()
+                self.assertEqual(step, "complete", result.stderr)
+
+    def test_requires_full_commit(self):
+        self.values["COMMIT_SHA"] = "abcdef0"
+        self.assert_blocked("validate-release")
+
+    def test_requires_each_deployment_parameter(self):
+        required = ["PROJECT_ID", "_REGION", "_RUNTIME", "_ENTRY_POINT", "_RUNTIME_SERVICE_ACCOUNT", "_FUNCTION_BUILD_SERVICE_ACCOUNT", "_STAGE_BUCKET", "_ARTIFACT_REPOSITORY"]
+        for key in required:
+            with self.subTest(key=key):
+                original = self.values[key]
+                self.values[key] = ""
+                self.assert_blocked("validate-release")
+                self.values[key] = original
+
+    def test_requires_local_source_and_ignore_rules(self):
+        (self.workspace / "app/.gcloudignore").unlink()
+        self.assert_blocked("validate-release")
+        (self.workspace / "app").rmdir()
+        self.assert_blocked("validate-release")
+
+    def test_rejects_source_outside_workspace(self):
+        for source in ["..", "../app", "/tmp/app", "gs://other-bucket/source.zip", "."]:
+            with self.subTest(source=source):
+                self.values["_SOURCE_DIR"] = source
+                self.assert_blocked("validate-release")
+
+    def test_rejects_default_or_shared_identities(self):
+        for identity in ["default", "account@other-project.iam.gserviceaccount.com", self.values["_FUNCTION_BUILD_SERVICE_ACCOUNT"]]:
+            with self.subTest(identity=identity):
+                self.values["_RUNTIME_SERVICE_ACCOUNT"] = identity
+                self.assert_blocked("validate-release")
+
+    def test_application_guard_prevents_deployment(self):
+        step, result = self.run_pipeline(real_guard=True)
+        self.assertEqual(step, "verify-application")
+        self.assertIn("not implemented", result.stderr)
+        self.assertFalse(self.record.exists())
+
+    def test_deployment_failure_propagates(self):
+        self.process_env["TEST_GCLOUD_EXIT"] = "7"
+        step, result = self.run_pipeline()
+        self.assertEqual(step, "deploy-function")
+        self.assertEqual(result.returncode, 7)
+
+
+if __name__ == "__main__":
+    unittest.main()
