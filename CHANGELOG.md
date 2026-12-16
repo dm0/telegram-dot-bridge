@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-16
+
 ### Changed
 
 - Set the custom public URL from the committed runtime configuration and allow
@@ -16,7 +18,6 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - Serve the liveness check at `/health` to avoid reserved Cloud Run paths.
 - Log the name of a missing or invalid runtime variable without exposing its value.
-
 - Add Cloud Resource Manager and Service Usage APIs to project setup before
   project inspection, and document retrying a failed release build after enabling
   a disabled API without changing its published tag.
@@ -50,5 +51,6 @@ flow still require deployment configuration and acceptance testing.
 - Deployment output is restricted to the function URL to avoid printing manually
   configured runtime credentials in Cloud Build logs.
 
-[Unreleased]: https://github.com/dm0/telegram-dot-bridge/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/dm0/telegram-dot-bridge/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/dm0/telegram-dot-bridge/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/dm0/telegram-dot-bridge/releases/tag/v0.1.0
