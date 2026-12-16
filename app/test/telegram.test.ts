@@ -8,7 +8,7 @@ test('Telegram API confirms family chat privacy and targets the original chat, t
   let requests = 0;
   const dependencies = telegramTransport({
     allowedChat: '123',
-    family: { chatId: groupId, userIds: ['456'], botUsername: 'family_test_bot', botId: '9000' },
+    familyGroups: [{ chatId: groupId, userIds: ['456'], botUsername: 'family_test_bot', botId: '9000' }],
   }, '9000:test-token', async (url, options) => {
     requests++;
     url = String(url);
@@ -28,10 +28,10 @@ test('Telegram API confirms family chat privacy and targets the original chat, t
     });
     return Response.json({ ok: true, result: { message_id: 105 } });
   });
-  assert.equal(await dependencies.isPrivateFamilyChat!(71), false);
+  assert.equal(await dependencies.isPrivateFamilyChat!(groupId, 71), false);
   activeUsernames = [];
-  assert.equal(await dependencies.isPrivateFamilyChat!(71), true);
-  assert.equal(await dependencies.isPrivateFamilyChat!(null), false);
+  assert.equal(await dependencies.isPrivateFamilyChat!(groupId, 71), true);
+  assert.equal(await dependencies.isPrivateFamilyChat!(groupId, null), false);
   assert.equal(await dependencies.sendTelegram(groupId, 104, 'ответ семье', 71), 105);
   assert.equal(await dependencies.sendTelegram(groupId, 104, 'ответ в General', 1), 105);
   await assert.rejects(dependencies.sendTelegram('-840', 104, 'blocked'));
@@ -57,5 +57,32 @@ test('diagnostic replies use the guest query or the original regular topic with 
     { method: 'sendMessage', body: { chat_id: chatId, message_thread_id: 71, text: 'Тест: получен message',
       reply_parameters: { message_id: 12, allow_sending_without_reply: false },
     } },
+  ]);
+});
+
+test('Telegram private topic replies have an explicit topic and require the original message', async () => {
+  let topics: boolean | undefined = true;
+  const sent: unknown[] = [];
+  const telegram = telegramTransport({ allowedChat: '123' }, '9000:test-token', async (url, init) => {
+    if (String(url).endsWith('/getMe')) {
+      return Response.json({ ok: true, result: { id: 9000, is_bot: true, has_topics_enabled: topics } });
+    }
+    assert.ok(String(url).endsWith('/sendMessage'));
+    sent.push(JSON.parse(init?.body as string));
+    return Response.json({ ok: true, result: { message_id: 101 } });
+  });
+  assert.equal(await telegram.privateTopicsEnabled(), true);
+  await assert.rejects(telegram.sendTelegram('123', 43, 'no topic'));
+  assert.equal(await telegram.sendTelegram('123', 43, 'topic', 71), 101);
+  topics = false;
+  await assert.rejects(telegram.sendTelegram('123', 43, 'wrong mode', 71));
+  assert.equal(await telegram.sendTelegram('123', 44, 'plain'), 101);
+  topics = undefined;
+  await assert.rejects(telegram.sendTelegram('123', 43, 'unknown mode'));
+  assert.deepEqual(sent, [
+    { chat_id: '123', text: 'topic', message_thread_id: 71,
+      reply_parameters: { message_id: 43, allow_sending_without_reply: false }, link_preview_options: { is_disabled: true } },
+    { chat_id: '123', text: 'plain',
+      reply_parameters: { message_id: 44, allow_sending_without_reply: true }, link_preview_options: { is_disabled: true } },
   ]);
 });

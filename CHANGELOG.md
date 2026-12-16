@@ -7,6 +7,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- Support exact subscriptions, separate recent context, and in-topic replies for confirmed topics in the owner's private Telegram chat.
+- Support multiple closed Telegram groups on one webhook with independent user allowlists and checked chat routes.
+
+### Changed
+
+- Configure groups with `TELEGRAM_FAMILY_GROUPS`, a JSON array. Replace the former `TELEGRAM_FAMILY_GROUP` setting during rollout.
+
 ## [0.4.1] - 2026-12-16
 
 ### Added

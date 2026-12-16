@@ -12,7 +12,7 @@ export interface Reply {
 export interface FamilyGroup {
   chatId: string; userIds: string[]; botUsername: string; botId: string;
 }
-export interface FamilyContext {
+export interface RouteContext {
   timeline: string; routeKey: string;
   threadId?: number;
   reference?: { message_id: number; user_id: string; text?: string; quote?: string };
@@ -23,7 +23,8 @@ export interface Message {
   subscriptionId: string; epoch: string; owner: string;
   delivery: 'pending' | 'delivered' | 'stopped' | 'exhausted';
   attempts: number; leaseUntil?: number; leaseToken?: string; reply?: Reply;
-  family?: FamilyContext;
+  // Keep the Firestore field used for scoped history and its existing index.
+  family?: RouteContext;
 }
 export interface Store {
   get<T>(key: string): Promise<T | undefined>;
@@ -44,7 +45,8 @@ export interface Dependencies {
   sendTelegram(chatId: string, messageId: number, text: string, threadId?: number): Promise<number>;
   answerGuestProbe?(queryId: string): Promise<void>;
   sendGroupProbe?(chatId: string, messageId: number, threadId?: number): Promise<void>;
-  isPrivateFamilyChat?(threadId: number | null): Promise<boolean>;
+  isPrivateFamilyChat?(chatId: string, threadId: number | null): Promise<boolean>;
+  privateTopicsEnabled(): Promise<boolean>;
   now(): number;
 }
 export interface Config {
@@ -52,7 +54,7 @@ export interface Config {
   telegramSecret: string; identityProject: string; identityApiKey: string;
   oauthClients: OAuthClient[];
   callbackHosts: string[]; origins: string[];
-  family?: FamilyGroup;
+  familyGroups?: FamilyGroup[];
   guestDiagnostics?: { mode: 'guest' | 'compare'; botUsername: string };
 }
 export interface OAuthClient { id: string; name: string; redirectUris: string[] }

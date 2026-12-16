@@ -47,6 +47,7 @@ async function fixture() {
     async authenticate() { throw new Error('Not installed'); }, async checkSubscription() { return false; },
     async authenticateTask() {}, async enqueue() { return 'queued'; },
     async postCallback(_url, body) { const data = JSON.parse(body); if (data.type === 'verification') return { status: 200, body: JSON.stringify({ challenge: data.challenge }) }; deliveries++; return { status: 202, body: '' }; },
+    async privateTopicsEnabled() { return false; },
     async sendTelegram(_chat, _message, text) { messages.push(text); return 5; },
   };
   const fetchClient = async () => Response.json({ client_id: CIMD, token_endpoint_auth_method: 'none', redirect_uris: [CALLBACK] });

@@ -5,7 +5,7 @@ import { afterEach, test } from 'node:test';
 import { createServer, type Server } from 'node:http';
 import { Webhook } from 'standardwebhooks';
 import { createApp } from '../src/bridge.js';
-import { familyGroup } from '../src/family.js';
+import { familyGroups } from '../src/family.js';
 import { hash } from '../src/security.js';
 import type { Config, Dependencies, Message, Store, Subscription } from '../src/model.js';
 
@@ -64,7 +64,8 @@ async function fixture(appConfig: Config = config) {
       queue.add(eventId);
       return 'queued';
     },
-    async isPrivateFamilyChat(threadId) { return threadId !== null; },
+    async privateTopicsEnabled() { return false; },
+    async isPrivateFamilyChat(_chatId, threadId) { return threadId !== null; },
     async sendTelegram(chat, message, text, threadId) { replies.push({ chat, message, text, ...(threadId === undefined ? {} : { threadId }) }); return 900; },
     async answerGuestProbe(queryId) { probeReplies.push(['guest', queryId]); },
     async sendGroupProbe(chatId, messageId, threadId) { probeReplies.push(['regular', chatId, messageId, threadId]); },
@@ -146,7 +147,7 @@ test('unauthorized webhook, user, chat, bot, group and stale updates produce no 
 });
 
 const family = { chatId: '-1001234567890123', userIds: ['456', '457'], botId: '9000', botUsername: 'family_test_bot' };
-const familyConfig = { ...config, family };
+const familyConfig = { ...config, familyGroups: [family] };
 const routeFor = (thread: number | 'group') => `regular:${family.chatId}:${thread}`;
 const familyUpdate = (f: Awaited<ReturnType<typeof fixture>>, id: number, thread = 71) => ({
   update_id: id, message: { ...f.update(id).message, message_id: id, text: '@family_test_bot вопрос',
@@ -325,10 +326,20 @@ test('family mentions and commands use their own subscription, topic context and
   assert.equal(f.deliveries.at(-1)!.url, 'https://callback.example/family/72');
 });
 
+test('family groups have unique chats and one case-insensitive bot username', () => {
+  const first = { chatId: family.chatId, userIds: family.userIds, botUsername: family.botUsername };
+  const second = { chatId: '-555', userIds: ['789'], botUsername: first.botUsername.toUpperCase() };
+  assert.deepEqual(familyGroups([first, second], family.botId), [
+    family, { ...second, botId: family.botId, botUsername: family.botUsername },
+  ]);
+  assert.throws(() => familyGroups(first, family.botId));
+  assert.throws(() => familyGroups([first, first], family.botId));
+  assert.throws(() => familyGroups([first, { ...second, botUsername: 'other_bot' }], family.botId));
+  assert.throws(() => familyGroups([{ ...first, threadIds: [71] }], family.botId));
+});
+
 test('topic changes leave event discovery unchanged and old subscription documents renew in place', async () => {
-  const oldConfig = { chatId: family.chatId, userIds: family.userIds, botUsername: family.botUsername, threadIds: [71] };
-  assert.deepEqual(familyGroup(oldConfig, family.botId), family);
-  const f = await fixture({ ...config, family: familyGroup(oldConfig, family.botId) });
+  const f = await fixture(familyConfig);
   const privateOnly = await fixture();
   const originalSchema = (await f.rpc('events/list')).result.events;
   assert.deepEqual(originalSchema, (await privateOnly.rpc('events/list')).result.events);
@@ -422,7 +433,7 @@ test('General requires a verified forum thread and the plain-group route accepts
   assert.equal(JSON.parse(forum.deliveries[0]!.body).data.route_key, routeFor(1));
 
   const plain = await fixture(familyConfig);
-  plain.deps.isPrivateFamilyChat = async threadId => threadId === null;
+  plain.deps.isPrivateFamilyChat = async (_chatId, threadId) => threadId === null;
   assert.equal((await subscribeFamily(plain, 1)).error.code, -32602);
   assert.ok((await subscribeFamily(plain, 'group')).result.id);
   await plain.telegram(general);
@@ -703,4 +714,140 @@ test('persisted chat filter is checked on ingestion, dispatch and tools', async 
   assert.equal((await f.deliver()).status, 204);
   assert.equal(f.deliveries.length, 0);
   assert.equal((await f.rpc('tools/call', { name: 'send_reply', arguments: { event_id: 'tg_42', text: 'reply' } })).error.code, -32602);
+});
+
+test('owner private topics keep exact routes, scoped history and durable replies', async () => {
+  const f = await fixture();
+  const subscribeTopic = (route: string) => f.rpc('events/subscribe', {
+    name: 'telegram.message.received', arguments: { chat_id: config.allowedChat, route_key: route },
+    delivery: { mode: 'webhook', url: 'https://callback.example/private/' + route, secret: f.signingKey },
+  });
+  const context = (id: number) => f.rpc('tools/call', { name: 'get_message', arguments: { event_id: `tg_${id}` } });
+  const reply = (id: number) => f.rpc('tools/call', {
+    name: 'send_reply', arguments: { event_id: `tg_${id}`, text: 'topic reply' },
+  });
+  const update = (id: number, thread: number, text: string) => ({
+    update_id: id, message: {
+      ...f.update(id).message, message_id: id, message_thread_id: thread, is_topic_message: true, text,
+    },
+  });
+  assert.ok((await f.subscribe()).result.id);
+  await f.telegram(f.update(990));
+  assert.ok((await context(990)).result.structuredContent);
+  assert.equal(JSON.parse(f.deliveries[0]!.body).data.route_key, undefined);
+  assert.equal((await subscribeTopic('private:123:71')).error.code, -32602);
+
+  f.deps.privateTopicsEnabled = async () => true;
+  for (const invalid of ['private:123:1', 'private:123:071', 'private:123:*', 'private:456:71', 'regular:123:71']) {
+    assert.equal((await subscribeTopic(invalid)).error.code, -32602);
+  }
+  for (const thread of [71, 72]) {
+    assert.ok((await subscribeTopic(`private:123:${thread}`)).result.id);
+  }
+
+  for (const [id, thread, text] of [[991, 71, 'marker A'], [992, 72, 'marker B'], [993, 71, 'follow A'], [994, 72, 'follow B']] as const) {
+    assert.equal((await f.telegram(update(id, thread, text))).status, 200);
+  }
+  const valid = update(995, 71, 'do not process');
+  for (const message of [
+    f.update(995).message,
+    { ...valid.message, message_thread_id: undefined },
+    { ...valid.message, is_topic_message: undefined },
+    { ...valid.message, message_thread_id: 1 },
+    { ...valid.message, message_thread_id: -71 },
+    { ...valid.message, message_thread_id: 9007199254740992 },
+    { ...valid.message, from: { id: 456, is_bot: false } },
+    { ...valid.message, sender_chat: { id: 123 } },
+    { ...valid.message, forward_origin: { type: 'user' } },
+    update(995, 73, 'unsubscribed').message,
+  ]) {
+    assert.equal((await f.telegram({ update_id: 995, message })).status, 200);
+    assert.equal(await f.store.get('event:tg_995'), undefined);
+  }
+  assert.equal((await f.telegram({ update_id: 995, guest_message: valid.message })).status, 200);
+  assert.equal(await f.store.get('event:tg_995'), undefined);
+
+  for (const [id, thread, prior] of [[993, 71, 'marker A'], [994, 72, 'marker B']] as const) {
+    const result = (await context(id)).result.structuredContent;
+    assert.equal(result.route_key, `private:123:${thread}`);
+    assert.deepEqual(result.history.map((item: Message) => item.text), [prior]);
+    assert.equal((await reply(id)).result.structuredContent.state, 'sent');
+    await f.telegram(update(id, thread, 'ignored duplicate'));
+    assert.equal((await reply(id)).result.structuredContent.state, 'sent');
+  }
+  assert.equal(f.deliveries.length, 5);
+  assert.deepEqual(f.replies, [
+    { chat: '123', message: 993, threadId: 71, text: 'topic reply' },
+    { chat: '123', message: 994, threadId: 72, text: 'topic reply' },
+  ]);
+  f.deps.privateTopicsEnabled = async () => { throw new Error('getMe unavailable'); };
+  assert.equal((await f.telegram(f.update(996))).status, 503);
+  assert.equal(await f.store.get('event:tg_996'), undefined);
+});
+
+test('closed groups with the same topic number have independent senders, contexts and replies', async () => {
+  const second = { ...family, chatId: '-1009876543210123', userIds: ['678', '679'] };
+  const cfg = { ...config, familyGroups: [{ ...family, userIds: [...family.userIds] }, second] };
+  const f = await fixture(cfg);
+  const publicChats = new Set<string>();
+  f.deps.isPrivateFamilyChat = async (chat, thread) => cfg.familyGroups.some(group => group.chatId === chat) &&
+    !publicChats.has(chat) && thread === 71;
+  const route = (chat: string) => `regular:${chat}:71`;
+  const subscribe = (chat: string, key = route(chat)) => f.rpc('events/subscribe', {
+    name: 'telegram.message.received', arguments: { chat_id: chat, route_key: key },
+    delivery: { mode: 'webhook', url: 'https://callback.example/closed/' + chat, secret: f.signingKey },
+  });
+  const update = (id: number, chat: string, userId: number, marker: string) => {
+    const base = familyUpdate(f, id);
+    return { ...base, message: {
+      ...base.message, chat: { ...base.message.chat, id: Number(chat) },
+      from: { id: userId, is_bot: false }, text: `@family_test_bot ${marker}`,
+    } };
+  };
+  const context = (id: number) => f.rpc('tools/call', { name: 'get_message', arguments: { event_id: `tg_${id}` } });
+  const reply = (id: number) => f.rpc('tools/call', {
+    name: 'send_reply', arguments: { event_id: `tg_${id}`, text: 'group reply' },
+  });
+  assert.equal((await subscribe(second.chatId, route(family.chatId))).error.code, -32602);
+  for (const chat of [family.chatId, second.chatId]) assert.ok((await subscribe(chat)).result.id);
+
+  for (const item of [
+    update(970, family.chatId, 456, 'first group'),
+    update(971, second.chatId, 678, 'second group'),
+    update(972, family.chatId, 457, 'follow first'),
+    update(973, second.chatId, 679, 'follow second'),
+  ]) assert.equal((await f.telegram(item)).status, 200);
+
+  for (const [id, chat, marker] of [[972, family.chatId, 'first group'], [973, second.chatId, 'second group']] as const) {
+    const result = (await context(id)).result.structuredContent;
+    assert.equal(result.route_key, route(chat));
+    assert.deepEqual(result.history.map((item: Message) => item.text), [`@family_test_bot ${marker}`]);
+    assert.equal((await reply(id)).result.structuredContent.state, 'sent');
+  }
+  assert.deepEqual(f.replies.map(({ chat, message, threadId }) => [chat, message, threadId]), [
+    [family.chatId, 972, 71], [second.chatId, 973, 71],
+  ]);
+  publicChats.add(second.chatId);
+  assert.equal((await context(973)).error.code, -32602);
+  assert.ok((await context(972)).result.structuredContent);
+  for (const item of [
+    update(974, second.chatId, 678, 'public'),
+    update(974, family.chatId, 678, 'wrong author'),
+    update(974, '-1005555555555', 456, 'unknown group'),
+  ]) {
+    await f.telegram(item);
+    assert.equal(await f.store.get('event:tg_974'), undefined);
+  }
+  publicChats.clear();
+  cfg.familyGroups[0]!.userIds = ['457'];
+  assert.equal((await context(970)).error.code, -32602);
+  assert.equal((await reply(970)).error.code, -32602);
+  assert.deepEqual((await context(972)).result.structuredContent.history, []);
+  await f.telegram(update(974, family.chatId, 456, 'removed author'));
+  cfg.familyGroups.pop();
+  assert.equal((await context(973)).error.code, -32602);
+  assert.equal((await reply(973)).error.code, -32602);
+  await f.telegram(update(974, second.chatId, 679, 'removed group'));
+  assert.equal(await f.store.get('event:tg_974'), undefined);
+  assert.equal(f.deliveries.length, 4);
 });

@@ -142,7 +142,7 @@ export function oauthServer(config: Config, dependencies: { store: Store; now():
         <ul>
           <li>Читать сообщения, которые ты отправляешь боту.</li>
           <li>Отправлять один ответ на каждое сообщение, в том числе в фоне.</li>
-          ${config.family ? '<li>Обрабатывать адресованные боту сообщения в настроенной закрытой семейной группе и отвечать в исходной теме.</li>' : ''}
+          ${config.familyGroups?.length ? '<li>Обрабатывать адресованные боту сообщения в настроенных закрытых семейных группах и отвечать в исходной теме.</li>' : ''}
         </ul>
         <form method="post" action="/oauth/consent">
           <input type="hidden" name="csrf" value="${csrf}">

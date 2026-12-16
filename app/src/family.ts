@@ -1,12 +1,12 @@
 import { hash } from './security.js';
-import type { FamilyContext, FamilyGroup, Message } from './model.js';
+import type { RouteContext, FamilyGroup, Message } from './model.js';
 
 export const FAMILY_RETENTION = 86_400_000;
 export const FAMILY_HISTORY_LIMIT = 5;
 
-export function familyGroup(value: unknown, botId: string): FamilyGroup {
+function familyGroup(value: unknown, botId: string): FamilyGroup {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid family group');
-  const { chatId, userIds, botUsername, threadIds: _legacyThreadIds, ...extra } = value as Record<string, unknown>;
+  const { chatId, userIds, botUsername, ...extra } = value as Record<string, unknown>;
   if (Object.keys(extra).length || typeof chatId !== 'string' || !/^-[1-9]\d*$/.test(chatId) ||
       !Number.isSafeInteger(Number(chatId)) || !Array.isArray(userIds) || !userIds.length || userIds.length > 50 ||
       !userIds.every(id => typeof id === 'string' && /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id))) ||
@@ -15,21 +15,44 @@ export function familyGroup(value: unknown, botId: string): FamilyGroup {
   return { chatId, userIds: [...new Set<string>(userIds)], botUsername: botUsername.toLowerCase(), botId };
 }
 
+export function familyGroups(value: unknown, botId: string): FamilyGroup[] {
+  if (!Array.isArray(value)) throw new Error('Expected an array of family groups');
+  const groups = value.map(group => familyGroup(group, botId));
+  if (new Set(groups.map(group => group.chatId)).size !== groups.length ||
+      new Set(groups.map(group => group.botUsername)).size > 1) throw new Error('Conflicting family groups');
+  return groups;
+}
+
 export const familyRouteKey = (chatId: string, threadId: number | null) => `regular:${chatId}:${threadId ?? 'group'}`;
+const privateRouteKey = (chatId: string, threadId: number) => `private:${chatId}:${threadId}`;
 const validThreadId = (id: unknown): id is number => typeof id === 'number' && Number.isSafeInteger(id) && id > 0;
 
-export function familyRoute(chatId: string, key: unknown): { key: string; threadId: number | null } | undefined {
+export function chatRoute(chatId: string, key: unknown): { key: string; threadId: number | null } | undefined {
   if (typeof key !== 'string') return;
-  if (key === familyRouteKey(chatId, null)) return { key, threadId: null };
+  const group = chatId.startsWith('-');
+  if (group && key === familyRouteKey(chatId, null)) return { key, threadId: null };
   const threadId = Number(key.slice(key.lastIndexOf(':') + 1));
-  if (validThreadId(threadId) && key === familyRouteKey(chatId, threadId)) return { key, threadId };
+  if (validThreadId(threadId) && (group || threadId !== 1) && key === (group ? familyRouteKey(chatId, threadId) : privateRouteKey(chatId, threadId))) {
+    return { key, threadId };
+  }
+}
+
+function timeline(routeKey: string, eventId: string, now: number): string {
+  return `${hash(routeKey)}:${String(now).padStart(16, '0')}:${eventId.slice(3).padStart(16, '0')}`;
+}
+
+export function privateTopicContext(input: Record<string, any>, chatId: string, eventId: string, now: number): RouteContext | undefined {
+  const threadId = input.message_thread_id;
+  if (input.is_topic_message !== true || !validThreadId(threadId) || threadId === 1) return;
+  const routeKey = privateRouteKey(chatId, threadId);
+  return { routeKey, threadId, timeline: timeline(routeKey, eventId, now) };
 }
 
 export function telegramId(value: unknown): string | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value !== 0 ? String(value) : undefined;
 }
 
-export function familyContext(input: Record<string, any>, group: FamilyGroup, eventId: string, now: number): FamilyContext | undefined {
+export function familyContext(input: Record<string, any>, group: FamilyGroup, eventId: string, now: number): RouteContext | undefined {
   const author = telegramId(input.from?.id);
   if (!author || !group.userIds.includes(author) || telegramId(input.chat?.id) !== group.chatId ||
       !['group', 'supergroup'].includes(input.chat.type) || input.chat.username) return;
@@ -54,7 +77,6 @@ export function familyContext(input: Record<string, any>, group: FamilyGroup, ev
   });
   if (!addressed && !replyToBot) return;
   const routeKey = familyRouteKey(group.chatId, threadId ?? null);
-  const topic = hash(routeKey);
   const reference = replyAuthor && Number.isSafeInteger(reply.message_id) && reply.message_id > 0 &&
     (replyToBot || (reply.from?.is_bot === false && group.userIds.includes(replyAuthor))) ? {
       message_id: reply.message_id as number, user_id: replyAuthor,
@@ -62,7 +84,7 @@ export function familyContext(input: Record<string, any>, group: FamilyGroup, ev
       ...(typeof input.quote?.text === 'string' ? { quote: input.quote.text.slice(0, 1024) } : {}),
     } : undefined;
   return {
-    routeKey, timeline: `${topic}:${String(now).padStart(16, '0')}:${eventId.slice(3).padStart(16, '0')}`,
+    routeKey, timeline: timeline(routeKey, eventId, now),
     ...(threadId === undefined ? {} : { threadId }),
     ...(reference ? { reference } : {}),
   };
