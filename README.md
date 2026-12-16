@@ -65,20 +65,29 @@ export BRIDGE_STAGE_BUCKET='<глобально-уникальное-имя-ба
 export BRIDGE_ARTIFACT_REPO='telegram-dot-bridge'
 
 gcloud auth login
-gcloud projects describe "$BRIDGE_PROJECT"
-gcloud billing projects describe "$BRIDGE_PROJECT"
 
 gcloud services enable \
+  serviceusage.googleapis.com cloudresourcemanager.googleapis.com \
   cloudfunctions.googleapis.com run.googleapis.com cloudbuild.googleapis.com \
   artifactregistry.googleapis.com storage.googleapis.com logging.googleapis.com \
   iam.googleapis.com \
   --project="$BRIDGE_PROJECT"
+
+gcloud projects describe "$BRIDGE_PROJECT"
+gcloud billing projects describe "$BRIDGE_PROJECT"
 ```
 
 Убедитесь, что billing включён. Регион должен поддерживать выбранный runtime,
 Cloud Run functions и Cloud Build repositories 2-го поколения.
 Создайте budget alert в Billing; это уведомление, а не ограничение расходов.
 Масштабирование функции до нуля не убирает расходы на сборки и хранилища.
+
+`cloudresourcemanager.googleapis.com` нужен и для проверки проекта в
+`gcloud functions deploy`. Если ошибка содержит `reason: SERVICE_DISABLED`,
+администратор проекта должен включить API из поля `service`, дождаться применения
+и повторить ту же сборку. Само это сообщение не доказывает нехватку IAM-ролей.
+Включение API выполняется при настройке проекта; build service account не нужны
+права администратора Service Usage для обычного деплоя.
 
 ### 2. Хранилище исходников и образов
 
@@ -545,6 +554,11 @@ gcloud run services add-iam-policy-binding "$BRIDGE_RUN_SERVICE" \
 её состояние и labels через `gcloud functions describe`. В логах использовать
 correlation IDs; не писать токены, signing secrets, callback URL или текст лички.
 `2xx` от MCP callback означает приём события, а не готовый ответ Dot.
+
+После исправления внешней настройки проекта, например включения API, повторите
+неуспешную сборку исходного тега через Cloud Build. Для этого новый GitHub release
+или перемещение опубликованного тега не требуется. Исправления кода публикуются
+отдельной версией по явной команде пользователя.
 
 Не запускайте два релиза одновременно: более старая сборка может закончиться
 позже новой. Для отката сделайте новый version tag на известном рабочем коммите

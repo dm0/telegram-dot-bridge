@@ -7,6 +7,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- Add Cloud Resource Manager and Service Usage APIs to project setup before
+  project inspection, and document retrying a failed release build after enabling
+  a disabled API without changing its published tag.
+
 ## [0.1.0] - 2026-12-16
 
 Initial prototype release. Live Google sign-in and the complete Telegram-to-Dot
