@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-16
+
 ### Changed
 
 - Send MCP events directly from the Telegram webhook on the first attempt. Queue retryable failures in Cloud Tasks with the same event ID.
@@ -98,7 +100,8 @@ flow still require deployment configuration and acceptance testing.
 - Deployment output is restricted to the function URL to avoid printing manually
   configured runtime credentials in Cloud Build logs.
 
-[Unreleased]: https://github.com/dm0/telegram-dot-bridge/compare/v0.1.6...HEAD
+[Unreleased]: https://github.com/dm0/telegram-dot-bridge/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/dm0/telegram-dot-bridge/compare/v0.1.6...v0.2.0
 [0.1.6]: https://github.com/dm0/telegram-dot-bridge/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/dm0/telegram-dot-bridge/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/dm0/telegram-dot-bridge/compare/v0.1.3...v0.1.4
