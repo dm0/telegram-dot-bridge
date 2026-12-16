@@ -5,8 +5,8 @@ export function telegramTransport(
   config: Pick<Config, 'allowedChat'>,
   botToken: string,
   fetchTelegram: typeof fetch = fetch,
-): Pick<Dependencies, 'isPrivateFamilyChat' | 'privateTopicsEnabled' | 'verifyGroup' | 'sendAdmin' | 'sendTelegram' | 'answerGuestProbe' | 'sendGroupProbe'> {
-  async function request(method: 'getMe' | 'getChat' | 'getChatMember' | 'sendMessage' | 'answerGuestQuery', body: Record<string, unknown>) {
+): Pick<Dependencies, 'isPrivateFamilyChat' | 'privateTopicsEnabled' | 'verifyGroup' | 'getGroupTitle' | 'answerAdminCallback' | 'sendAdmin' | 'sendTelegram' | 'answerGuestProbe' | 'sendGroupProbe'> {
+  async function request(method: 'getMe' | 'getChat' | 'getChatMember' | 'sendMessage' | 'answerGuestQuery' | 'answerCallbackQuery', body: Record<string, unknown>) {
     const response = await fetchTelegram(`https://api.telegram.org/bot${botToken}/${method}`, {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10_000),
       headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
@@ -20,6 +20,10 @@ export function telegramTransport(
   function closedGroup(chat: Record<string, unknown>, chatId: string) {
     return telegramId(chat.id) === chatId && (chat.type === 'group' || chat.type === 'supergroup') &&
       !chat.username && (chat.active_usernames === undefined || (Array.isArray(chat.active_usernames) && chat.active_usernames.length === 0));
+  }
+
+  function groupTitle(chat: Record<string, unknown>) {
+    return typeof chat.title === 'string' ? chat.title.replace(/[\p{Cc}\p{Cf}]/gu, ' ').trim().slice(0, 48) || undefined : undefined;
   }
 
   async function botInfo() {
@@ -49,6 +53,13 @@ export function telegramTransport(
            !(member.status === 'restricted' && member.is_member === true)) ||
           typeof bot.username !== 'string' || !/^[a-z][a-z0-9_]{4,31}$/i.test(bot.username)) return;
       return { botId, botUsername: bot.username.toLowerCase() };
+    },
+    async getGroupTitle(chatId) {
+      const chat = await request('getChat', { chat_id: chatId });
+      if (closedGroup(chat, chatId)) return groupTitle(chat);
+    },
+    async answerAdminCallback(queryId) {
+      await request('answerCallbackQuery', { callback_query_id: queryId });
     },
     async sendAdmin(messageId, text, threadId, markup) {
       if (await privateTopicsEnabled() !== (threadId !== undefined)) throw new Error('Private chat topic mode changed');

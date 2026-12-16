@@ -48,6 +48,8 @@ export interface Dependencies {
   isPrivateFamilyChat?(chatId: string, threadId: number | null): Promise<boolean>;
   privateTopicsEnabled(): Promise<boolean>;
   verifyGroup?(chatId: string): Promise<Pick<FamilyGroup, 'botId' | 'botUsername'> | undefined>;
+  getGroupTitle?(chatId: string): Promise<string | undefined>;
+  answerAdminCallback?(queryId: string): Promise<void>;
   sendAdmin?(messageId: number, text: string, threadId?: number, markup?: Record<string, unknown>): Promise<void>;
   now(): number;
 }

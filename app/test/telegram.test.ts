@@ -118,3 +118,25 @@ test('enrollment checks the exact closed chat and the bot membership with Telegr
   returnedChat = '-1009876543210123';
   assert.equal(await telegram.verifyGroup!(chatId), undefined);
 });
+
+test('inline admin responses acknowledge the callback and send the keyboard in the original topic', async () => {
+  const calls: { method: string; body: Record<string, unknown> }[] = [];
+  const telegram = telegramTransport({ allowedChat: '123' }, '9000:test-token', async (url, init) => {
+    const method = String(url).split('/').at(-1)!;
+    calls.push({ method, body: JSON.parse(init?.body as string) });
+    return Response.json({ ok: true, result: method === 'getMe'
+      ? { id: 9000, is_bot: true, has_topics_enabled: true }
+      : method === 'sendMessage' ? { message_id: 19 } : true });
+  });
+  const keyboard = { inline_keyboard: [[{ text: 'Назад', callback_data: 'access:000000000000000000000000:0' }]] };
+  await telegram.answerAdminCallback!('callback');
+  await telegram.sendAdmin!(18, 'Доступ к группам', 71, keyboard);
+  assert.deepEqual(calls, [
+    { method: 'answerCallbackQuery', body: { callback_query_id: 'callback' } },
+    { method: 'getMe', body: {} },
+    { method: 'sendMessage', body: {
+      chat_id: '123', text: 'Доступ к группам', message_thread_id: 71, reply_markup: keyboard,
+      reply_parameters: { message_id: 18, allow_sending_without_reply: false },
+    } },
+  ]);
+});

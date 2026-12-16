@@ -151,7 +151,7 @@ export class FirestoreStore implements Store {
       const { value, result } = fn(snapshot.exists ? snapshot.data() as T : undefined);
       if (value !== undefined) {
         const data = JSON.parse(JSON.stringify(value));
-        if (key.startsWith('oauth:') || key.startsWith('telegram-probe:') || key.startsWith('telegram-admin:')) data.deleteAfter = new Date(data.expiresAt);
+        if (key.startsWith('oauth:') || key.startsWith('telegram-probe:') || key.startsWith('telegram-admin:') || key.startsWith('telegram-menu:')) data.deleteAfter = new Date(data.expiresAt);
         if (key.startsWith('event:') && data.family) data.deleteAfter = new Date(Math.max(data.createdAt, Date.parse(data.timestamp)) + FAMILY_RETENTION);
         transaction.set(reference, data);
       }

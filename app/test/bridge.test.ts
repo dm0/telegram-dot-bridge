@@ -49,6 +49,7 @@ async function fixture(appConfig: Config = config, groups: FamilyGroup[] = []) {
   const signingKey = `whsec_${randomBytes(32).toString('base64')}`;
   const queue = new Set<string>();
   const replies: { chat: string; message: number; text: string; threadId?: number }[] = [];
+  const acknowledged: string[] = [];
   const adminReplies: { messageId: number; text: string; threadId?: number; markup?: Record<string, unknown> }[] = [];
   const probeReplies: unknown[][] = [];
   const deliveries: { url: string; body: string; headers: Record<string, string> }[] = [];
@@ -66,6 +67,7 @@ async function fixture(appConfig: Config = config, groups: FamilyGroup[] = []) {
       queue.add(eventId);
       return 'queued';
     },
+    async answerAdminCallback(queryId) { acknowledged.push(queryId); },
     async sendAdmin(messageId, text, threadId, markup) { adminReplies.push({ messageId, text, threadId, markup }); },
     async privateTopicsEnabled() { return false; },
     async isPrivateFamilyChat(_chatId, threadId) { return threadId !== null; },
@@ -107,7 +109,7 @@ async function fixture(appConfig: Config = config, groups: FamilyGroup[] = []) {
   } });
   const telegram = (body: unknown = update(), secret = config.telegramSecret) => post('/telegram/webhook', body, { 'X-Telegram-Bot-Api-Secret-Token': secret });
   const deliver = (id = 'tg_42', token = 'task-token') => post('/tasks/deliver', { event_id: id }, { authorization: `Bearer ${token}` });
-  return { deps, store, signingKey, queue, replies, adminReplies, probeReplies, deliveries, post, rpc, subscribe, update, telegram, deliver,
+  return { deps, store, signingKey, queue, replies, adminReplies, acknowledged, probeReplies, deliveries, post, rpc, subscribe, update, telegram, deliver,
     async restart() { base = await listen(createApp(appConfig, deps)); },
     advance(ms: number) { now += ms; }, enableAutoReply() { autoReply = true; },
     failNextDelivery() { failNext = true; },
@@ -988,4 +990,148 @@ test('admin confirmation and previews stay in the confirmed private topic', asyn
   assert.deepEqual(f.adminReplies.map(reply => reply.threadId), [71, 72, 71]);
   assert.match(f.adminReplies.at(-1)!.text, /отключена/);
   assert.equal(f.deliveries.length, 0);
+});
+
+test('inline access menu is scoped to the owner and topic, with one-time changes', async () => {
+  const second = { ...family, chatId: '-1009876543210123', userIds: ['678'] };
+  const third = '-1005555555555';
+  const f = await fixture(config, [family, second]);
+  f.deps.privateTopicsEnabled = async () => true;
+  f.deps.getGroupTitle = async chatId => chatId === family.chatId ? 'Семья' : undefined;
+  f.deps.verifyGroup = async chatId => chatId === third
+    ? { botId: family.botId, botUsername: family.botUsername } : undefined;
+  const state = () => f.store.get<GroupAccess>('telegram-group-access');
+  let id = 1300;
+  let latestAck = '';
+  const message = (fields: Record<string, unknown>, threadId = 71) => ({
+    ...f.update(++id).message, message_id: id, message_thread_id: threadId, is_topic_message: true, ...fields,
+  });
+  const update = (fields: Record<string, unknown>) => {
+    const input = message(fields);
+    return f.telegram({ update_id: id, message: input });
+  };
+  const buttons = () => {
+    const keyboard = f.adminReplies.at(-1)!.markup!.inline_keyboard as { text: string; callback_data: string }[][];
+    return keyboard.flat();
+  };
+  const key = (label: string) => {
+    const target = buttons().find(item => item.text === label);
+    assert.ok(target, `button ${label}`);
+    assert.ok(Buffer.byteLength(target.callback_data) <= 64);
+    assert.match(target.callback_data, /^access:[a-f0-9]{24}:[0-9]{1,2}$/);
+    return target.callback_data;
+  };
+  const press = async (data: string, threadId = 71, userId = 123, fields: Record<string, unknown> = {}) => {
+    const input = message({ from: { id: 9000, is_bot: true }, ...fields }, threadId);
+    latestAck = `query-${id}`;
+    return f.telegram({ update_id: id, callback_query: {
+      id: latestAck, data, message: input, from: { id: userId, is_bot: false },
+    } });
+  };
+  const openGroup = async (label: string) => { await update({ text: '/access' }); await press(key(label)); };
+
+  await openGroup(`Семья (${family.chatId})`);
+  assert.equal(f.adminReplies.at(-1)!.threadId, 71);
+  assert.ok(f.acknowledged.includes(latestAck));
+  await press(key('Пользователи'));
+  assert.match(f.adminReplies.at(-1)!.text, /456\n457/);
+  await press(key('Назад'));
+  await press(key('Назад'));
+  await press(key(second.chatId));
+  await press(key('Пользователи'));
+  assert.match(f.adminReplies.at(-1)!.text, /678/);
+  assert.doesNotMatch(f.adminReplies.at(-1)!.text, /456/);
+
+  await openGroup(`Семья (${family.chatId})`);
+  await press(key('Добавить пользователя'));
+  const markup = f.adminReplies.at(-1)!.markup!.keyboard as Record<string, any>[][];
+  await update({ text: undefined, users_shared: {
+    request_id: markup[0]![0]!.request_users.request_id, users: [{ user_id: 998 }],
+  } });
+  const confirm = key('Подтвердить');
+  const cancel = key('Отмена');
+  const repliesBefore = f.adminReplies.length;
+  await press(confirm, 71, 456);
+  await press(confirm, 72);
+  await press(confirm, 71, 123, { chat: { id: 456, type: 'private' } });
+  await press(confirm.replace(/:\d+$/, ':99'));
+  assert.equal(f.adminReplies.length, repliesBefore);
+  assert.deepEqual((await state())?.groups[0]!.userIds, ['456', '457']);
+  await press(cancel);
+  const afterCancel = f.adminReplies.length;
+  assert.match(f.adminReplies.at(-1)!.text, /отменено/);
+  await press(confirm);
+  assert.equal(f.adminReplies.length, afterCancel);
+  assert.deepEqual((await state())?.groups[0]!.userIds, ['456', '457']);
+
+  await openGroup(`Семья (${family.chatId})`);
+  await press(key('Добавить пользователя'));
+  const pick = f.adminReplies.at(-1)!.markup!.keyboard as Record<string, any>[][];
+  await update({ text: undefined, users_shared: {
+    request_id: pick[0]![0]!.request_users.request_id, users: [{ user_id: 998 }],
+  } });
+  const freshConfirm = key('Подтвердить');
+  await Promise.all([press(freshConfirm), press(freshConfirm)]);
+  assert.deepEqual((await state())?.groups[0]!.userIds, ['456', '457', '998']);
+  assert.deepEqual((await state())?.groups[1]!.userIds, ['678']);
+
+  await openGroup(`Семья (${family.chatId})`);
+  await press(key('Убрать пользователя'));
+  assert.deepEqual(buttons().map(item => item.text), ['456', '457', '998', 'Назад']);
+  await press(key('998'));
+  assert.match(f.adminReplies.at(-1)!.text, /998/);
+  const expired = key('Подтвердить');
+  f.advance(5 * 60_000 + 1);
+  await press(expired);
+  assert.ok((await state())?.groups[0]!.userIds.includes('998'));
+
+  await openGroup(`Семья (${family.chatId})`);
+  await press(key('Убрать пользователя'));
+  await press(key('998'));
+  await press(key('Подтвердить'));
+  assert.deepEqual((await state())?.groups[0]!.userIds, ['456', '457']);
+
+  await update({ text: '/access' });
+  await press(key('Добавить группу'));
+  const picker = f.adminReplies.at(-1)!.markup!.keyboard as Record<string, any>[][];
+  await update({ text: undefined, chat_shared: {
+    request_id: picker[0]![0]!.request_chat.request_id, chat_id: Number(third),
+  } });
+  assert.match(f.adminReplies.at(-1)!.text, /-1005555555555/);
+  await press(key('Подтвердить'));
+  assert.deepEqual((await state())?.groups[2]!.userIds, ['123']);
+  await openGroup(second.chatId);
+  await press(key('Отключить группу'));
+  await press(key('Подтвердить'));
+  assert.deepEqual((await state())?.groups.map(group => group.chatId), [family.chatId, third]);
+  assert.equal(f.deliveries.length, 0);
+  assert.equal(f.replies.length, 0);
+});
+
+test('inline access menu paginates groups and member selection', async () => {
+  const groups = Array.from({ length: 10 }, (_, index) => ({
+    ...family, chatId: String(-1000 - index), userIds: Array.from({ length: 10 }, (_, user) => String(100 + user)),
+  }));
+  const f = await fixture(config, groups);
+  let id = 1900;
+  await f.telegram({ ...f.update(id), message: { ...f.update(id).message, text: '/access' } });
+  const buttons = () => (f.adminReplies.at(-1)!.markup!.inline_keyboard as
+    { text: string; callback_data: string }[][]).flat();
+  async function press(label: string) {
+    const data = buttons().find(item => item.text === label)?.callback_data;
+    assert.ok(data);
+    await f.telegram({ update_id: ++id, callback_query: {
+      id: `query-${id}`, data, from: { id: 123, is_bot: false },
+      message: { ...f.update(id).message, from: { id: 9000, is_bot: true } },
+    } });
+  }
+  assert.equal(buttons().some(item => item.text === '-1009'), false);
+  await press('Следующая →');
+  await press('-1009');
+  await press('Убрать пользователя');
+  assert.equal(buttons().some(item => item.text === '109'), false);
+  await press('Следующая →');
+  assert.equal(buttons().some(item => item.text === '109'), true);
+  await press('← Предыдущая');
+  assert.equal(buttons().some(item => item.text === '100'), true);
 });

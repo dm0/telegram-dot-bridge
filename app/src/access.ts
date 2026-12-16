@@ -5,6 +5,8 @@ import { equal } from './security.js';
 
 const KEY = 'telegram-group-access';
 const FLOW_TTL = 5 * 60_000;
+const MENU_PAGE_SIZE = 8;
+const menuKey = /^access:([0-9a-f]{24}):(0|[1-9]\d?)$/;
 const DAY = 86_400_000;
 const command = /^\/access(?:@[a-z0-9_]+)?(?=\s|$)/i;
 type Action = 'add-group' | 'disable' | 'add-user' | 'revoke-user';
@@ -14,11 +16,23 @@ type Flow = OwnerChat & { expiresAt: number } & (
   | { kind: 'pick'; requestId: number; action: 'add-group' | 'add-user'; groupId?: string }
   | { kind: 'confirm'; token: string; change: Change }
 );
-export type GroupAccess = { groups: FamilyGroup[]; flow?: Flow };
+export type GroupAccess = { groups: FamilyGroup[]; flow?: Flow; revision?: number };
+type Menu = OwnerChat & { expiresAt: number; revision: number; actions: string[][]; used?: true };
+type Button = { text: string; args: string[] };
+const button = (text: string, ...args: string[]): Button => ({ text, args });
+const groupLabel = (group: FamilyGroup, title?: string) => title ? `${title} (${group.chatId})` : group.chatId;
+const pageNumber = (raw?: string) => raw && /^\d+$/.test(raw) && Number.isSafeInteger(Number(raw)) ? Number(raw) : 0;
+
+function navigationButtons(length: number, page: number, args: string[]) {
+  const buttons: Button[] = [];
+  if (page > 0) buttons.push(button('← Предыдущая', ...args, String(page - 1)));
+  if ((page + 1) * MENU_PAGE_SIZE < length) buttons.push(button('Следующая →', ...args, String(page + 1)));
+  return buttons;
+}
 const readAccess = async (store: Store): Promise<GroupAccess> => await store.get<GroupAccess>(KEY) ?? { groups: [] };
 export const groupAccess = async (store: Store, chatId: unknown) =>
   (await readAccess(store)).groups.find(group => group.chatId === chatId);
-const sameLocation = (flow: Flow, location: OwnerChat) =>
+const sameLocation = (flow: OwnerChat, location: OwnerChat) =>
   flow.owner === location.owner && flow.privateChat === location.privateChat && flow.threadId === location.threadId;
 const validId = (value: string | undefined, group: boolean): value is string => value !== undefined &&
   (group ? /^-[1-9]\d*$/.test(value) : /^[1-9]\d*$/.test(value)) && Number.isSafeInteger(Number(value));
@@ -29,13 +43,24 @@ const labels: Record<Action, string> = {
 const help = 'Группы и доступ\n/access users CHAT_ID\n/access add-group [CHAT_ID]\n/access disable CHAT_ID\n/access add-user CHAT_ID [USER_ID]\n/access revoke-user CHAT_ID USER_ID';
 
 export async function handleAccess(update: Record<string, any>, config: Config, deps: Dependencies) {
-  const input = update.message;
-  const text = typeof input?.text === 'string' ? input.text.trimStart() : '';
+  const callback = update.callback_query;
+  const callbackKey = typeof callback?.data === 'string' ? menuKey.exec(callback.data) : null;
+  const input = callback ? callback.message : update.message;
+  const sender = callback ? callback.from : input?.from;
+  const text = !callback && typeof input?.text === 'string' ? input.text.trimStart() : '';
   const matched = command.exec(text);
-  if (!matched && !input?.chat_shared && !input?.users_shared) return false;
-  if (matched?.[0].includes('@') || update.guest_message !== undefined || input.chat?.type !== 'private' ||
-      telegramId(input.chat.id) !== config.allowedChat || telegramId(input.from?.id) !== config.allowedUser ||
-      input.from?.is_bot !== false || input.sender_chat || input.forward_origin || input.is_automatic_forward ||
+  if (!callbackKey && !matched && !input?.chat_shared && !input?.users_shared) return false;
+
+  if (callbackKey) {
+    if (typeof callback.id !== 'string' || !callback.id.length || callback.id.length > 128) return true;
+    // Acknowledge presses without returning any administrative data to the caller.
+    try { await deps.answerAdminCallback?.(callback.id); } catch { /* A missing ACK does not authorize or retry an action. */ }
+  }
+  if (callback && (!callbackKey || update.message || input?.from?.is_bot !== true ||
+      telegramId(input.from.id) !== config.telegramBotId)) return true;
+  if (matched?.[0].includes('@') || update.guest_message !== undefined || input?.chat?.type !== 'private' ||
+      telegramId(input.chat.id) !== config.allowedChat || telegramId(sender?.id) !== config.allowedUser ||
+      sender?.is_bot !== false || input.sender_chat || input.forward_origin || input.is_automatic_forward ||
       input.guest_query_id !== undefined || input.guest_bot_caller_user || input.guest_bot_caller_chat ||
       input.business_connection_id !== undefined || !Number.isSafeInteger(input.message_id) || input.message_id <= 0 ||
       !Number.isSafeInteger(input.date) || input.date * 1000 < deps.now() - DAY || input.date * 1000 > deps.now() + 60_000) return true;
@@ -57,14 +82,51 @@ export async function handleAccess(update: Record<string, any>, config: Config, 
   const state = await readAccess(store);
   const now = deps.now();
   const flow = state.flow && state.flow.expiresAt > now && sameLocation(state.flow, location) ? state.flow : undefined;
-  const args = matched ? text.slice(matched[0].length).trim().split(/\s+/).filter(Boolean) : [];
+  const revision = state.revision ?? 0;
+  let args = matched ? text.slice(matched[0].length).trim().split(/\s+/).filter(Boolean) : [];
+  if (callbackKey) {
+    const selection = await store.change<Menu, string[] | undefined>(`telegram-menu:${callbackKey[1]}`, current => {
+      const action = current?.actions[Number(callbackKey[2])];
+      if (!current || !action || current.used || current.expiresAt <= deps.now() ||
+          current.revision !== revision || !sameLocation(current, location)) return { value: undefined, result: undefined };
+      return { value: { ...current, used: true }, result: action };
+    });
+    if (!selection) return true;
+    args = selection;
+  }
   const [verb, id, user] = args;
+  const commandInput = matched || callbackKey;
+  const sendMenu = async (text: string, rows: Button[][]) => {
+    const key = randomBytes(12).toString('hex');
+    const actions = rows.flat().map(item => item.args);
+    await store.change<Menu, void>(`telegram-menu:${key}`, () => ({
+      value: { ...location, expiresAt: deps.now() + FLOW_TTL, revision, actions }, result: undefined,
+    }));
+    let index = 0;
+    await send(text, { inline_keyboard: rows.map(row =>
+      row.map(item => ({ text: item.text, callback_data: `access:${key}:${index++}` }))) });
+  };
+  const displayName = async (group: FamilyGroup) =>
+    groupLabel(group, await deps.getGroupTitle?.(group.chatId).catch(() => undefined));
   const saveFlow = (next: Flow) => store.change<GroupAccess, boolean>(KEY, current => {
-    if (flow?.kind === 'pick' && !matched && (current?.flow?.kind !== 'pick' || current.flow.requestId !== flow.requestId ||
+    if (callbackKey && (current?.revision ?? 0) !== revision) return { value: undefined, result: false };
+    if (flow?.kind === 'pick' && !commandInput && (current?.flow?.kind !== 'pick' || current.flow.requestId !== flow.requestId ||
         current.flow.expiresAt <= deps.now() || !sameLocation(current.flow, location))) return { value: undefined, result: false };
-    return { value: { groups: current?.groups ?? [], flow: next }, result: true };
+    return { value: { ...current, groups: current?.groups ?? [], flow: next }, result: true };
   });
 
+  if (callbackKey && verb === 'cancel') {
+    const cancelled = await store.change<GroupAccess, boolean>(KEY, current => {
+      const pending = current?.flow;
+      if (!current || (current.revision ?? 0) !== revision || pending?.kind !== 'confirm' ||
+          pending.expiresAt <= deps.now() || !sameLocation(pending, location) || !id || !equal(pending.token, id)) {
+        return { value: undefined, result: false };
+      }
+      return { value: { groups: current.groups, revision }, result: true };
+    });
+    if (cancelled) await send('Изменение отменено.');
+    return true;
+  }
   if (verb === 'confirm') {
     if (args.length !== 2 || !id || flow?.kind !== 'confirm' || !equal(flow.token, id)) {
       await send('Подтверждение устарело или не подходит к этой команде. Начните заново через /access.');
@@ -74,7 +136,7 @@ export async function handleAccess(update: Record<string, any>, config: Config, 
     const bot = change.action === 'add-group' ? await deps.verifyGroup?.(change.groupId).catch(() => undefined) : undefined;
     const result = await store.change<GroupAccess, string>(KEY, current => {
       const pending = current?.flow;
-      if (!current || pending?.kind !== 'confirm' || pending.expiresAt <= deps.now() ||
+      if (!current || (callbackKey && (current.revision ?? 0) !== revision) || pending?.kind !== 'confirm' || pending.expiresAt <= deps.now() ||
           !sameLocation(pending, location) || !equal(pending.token, id)) return { value: undefined, result: 'Подтверждение устарело.' };
       const existing = current.groups.find(group => group.chatId === change.groupId);
       let groups = current.groups;
@@ -95,31 +157,65 @@ export async function handleAccess(update: Record<string, any>, config: Config, 
           text = `Группа ${change.groupId}. ${change.action === 'add-user' ? 'Допущен' : 'Допуск отозван для'} ${change.userId}.`;
         }
       }
-      return { value: { groups }, result: text };
+      return { value: { groups, revision: (current.revision ?? 0) + (groups === current.groups ? 0 : 1) }, result: text };
     });
     await send(result, removeKeyboard);
     return true;
   }
-  if ((verb === 'users' && args.length === 2) || (matched && !verb)) {
-    const group = state.groups.find(item => item.chatId === id);
-    const lines = verb === 'users'
-      ? group ? [`Группа ${group.chatId}`, ...group.userIds] : ['Группа не настроена.']
-      : [help, ...(state.groups.length ? state.groups.map(item => `Группа ${item.chatId}, пользователей: ${item.userIds.length}`) : ['Группы пока не настроены.'])];
-    let page = '';
-    for (const line of lines) {
-      if (page.length + line.length > 3900) { await send(page); page = ''; }
-      page += (page ? '\n' : '') + line;
+  if ((matched && !verb) || (callbackKey && verb === 'groups')) {
+    const page = pageNumber(id);
+    const offset = page * MENU_PAGE_SIZE;
+    const visible = await Promise.all(state.groups.slice(offset, offset + MENU_PAGE_SIZE)
+      .map(async group => button(await displayName(group), 'group', group.chatId, String(page))));
+    const rows = visible.map(item => [item]);
+    const navigation = navigationButtons(state.groups.length, page, ['groups']);
+    if (navigation.length) rows.push(navigation);
+    rows.push([button('Добавить группу', 'add-group')]);
+    await sendMenu(state.groups.length ? 'Доступ к группам' : 'Группы пока не настроены.', rows);
+    return true;
+  }
+
+  const group = state.groups.find(item => item.chatId === id);
+  if (callbackKey && verb === 'group') {
+    if (group) await sendMenu(await displayName(group), [
+      [button('Пользователи', 'list-users', group.chatId, '0')],
+      [button('Добавить пользователя', 'add-user', group.chatId)],
+      [button('Убрать пользователя', 'remove-users', group.chatId, '0')],
+      [button('Отключить группу', 'disable', group.chatId)],
+      [button('Назад', 'groups', user ?? '0')],
+    ]);
+    return true;
+  }
+
+  if (callbackKey && (verb === 'list-users' || verb === 'remove-users')) {
+    if (!group) return true;
+    const page = pageNumber(user);
+    const users = group.userIds;
+    const visible = users.slice(page * MENU_PAGE_SIZE, (page + 1) * MENU_PAGE_SIZE);
+    const rows = verb === 'remove-users'
+      ? visible.map(userId => [button(userId, 'revoke-user', group.chatId, userId)]) : [];
+    const navigation = navigationButtons(users.length, page, [verb, group.chatId]);
+    if (navigation.length) rows.push(navigation);
+    const text = verb === 'remove-users' && visible.length ? 'Выберите пользователя для отзыва допуска.' : visible.join('\n');
+    rows.push([button('Назад', 'group', group.chatId)]);
+    await sendMenu(`${await displayName(group)}\n${text || 'Список пуст.'}`, rows);
+    return true;
+  }
+
+  if (matched && verb === 'users' && args.length === 2) {
+    if (!group) { await send('Группа не настроена.'); return true; }
+    for (let offset = 0; offset < Math.max(group.userIds.length, 1); offset += 100) {
+      await send(`Группа ${group.chatId}\n${group.userIds.slice(offset, offset + 100).join('\n')}`);
     }
-    await send(page);
     return true;
   }
 
   const known = (groupId: string | undefined): groupId is string => state.groups.some(group => group.chatId === groupId);
   let change: Change | undefined;
-  if (matched) {
+  if (commandInput) {
     if ((verb === 'add-group' && args.length === 1) || (verb === 'add-user' && args.length === 2 && known(id))) {
       const requestId = randomInt(1, 2 ** 31 - 1);
-      await saveFlow({ ...location, kind: 'pick', requestId, action: verb, groupId: id, expiresAt: now + FLOW_TTL });
+      if (!await saveFlow({ ...location, kind: 'pick', requestId, action: verb, groupId: id, expiresAt: now + FLOW_TTL })) return true;
       const button = verb === 'add-group'
         ? { text: 'Выбрать закрытую группу', request_chat: { request_id: requestId, chat_is_channel: false, chat_has_username: false, bot_is_member: true } }
         : { text: 'Выбрать пользователя', request_users: { request_id: requestId, user_is_bot: false, max_quantity: 1 } };
@@ -156,7 +252,9 @@ export async function handleAccess(update: Record<string, any>, config: Config, 
   const token = randomBytes(16).toString('hex');
   const prepared = await saveFlow({ ...location, kind: 'confirm', token, change, expiresAt: now + FLOW_TTL });
   if (prepared) {
-    await send(`${labels[change.action]}\nГруппа: ${change.groupId}${change.userId ? '\nПользователь: ' + change.userId : ''}\nПодтвердите в течение пяти минут в этом же чате и топике:\n/access confirm ${token}`, removeKeyboard);
+    await sendMenu(`${labels[change.action]}\nГруппа: ${change.groupId}${change.userId ? '\nПользователь: ' + change.userId : ''}\nПодтвердите в течение пяти минут в этом же чате и топике. Запасная команда:\n/access confirm ${token}`, [
+      [button('Подтвердить', 'confirm', token), button('Отмена', 'cancel', token)],
+    ]);
   }
   return true;
 }

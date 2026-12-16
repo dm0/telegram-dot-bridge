@@ -7,6 +7,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- Open group access management from the owner's Telegram command menu with a chat-scoped setup script.
+- Navigate group and member lists and confirm or cancel changes with expiring, one-time buttons. Enable `callback_query` on the existing webhook to use the inline menu.
+
 ## [0.5.0] - 2026-12-16
 
 ### Added
