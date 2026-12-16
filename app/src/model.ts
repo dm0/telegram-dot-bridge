@@ -47,6 +47,8 @@ export interface Dependencies {
   sendGroupProbe?(chatId: string, messageId: number, threadId?: number): Promise<void>;
   isPrivateFamilyChat?(chatId: string, threadId: number | null): Promise<boolean>;
   privateTopicsEnabled(): Promise<boolean>;
+  verifyGroup?(chatId: string): Promise<Pick<FamilyGroup, 'botId' | 'botUsername'> | undefined>;
+  sendAdmin?(messageId: number, text: string, threadId?: number, markup?: Record<string, unknown>): Promise<void>;
   now(): number;
 }
 export interface Config {
@@ -54,7 +56,7 @@ export interface Config {
   telegramSecret: string; identityProject: string; identityApiKey: string;
   oauthClients: OAuthClient[];
   callbackHosts: string[]; origins: string[];
-  familyGroups?: FamilyGroup[];
+  telegramBotId: string;
   guestDiagnostics?: { mode: 'guest' | 'compare'; botUsername: string };
 }
 export interface OAuthClient { id: string; name: string; redirectUris: string[] }

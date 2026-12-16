@@ -4,25 +4,6 @@ import type { RouteContext, FamilyGroup, Message } from './model.js';
 export const FAMILY_RETENTION = 86_400_000;
 export const FAMILY_HISTORY_LIMIT = 5;
 
-function familyGroup(value: unknown, botId: string): FamilyGroup {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid family group');
-  const { chatId, userIds, botUsername, ...extra } = value as Record<string, unknown>;
-  if (Object.keys(extra).length || typeof chatId !== 'string' || !/^-[1-9]\d*$/.test(chatId) ||
-      !Number.isSafeInteger(Number(chatId)) || !Array.isArray(userIds) || !userIds.length || userIds.length > 50 ||
-      !userIds.every(id => typeof id === 'string' && /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id))) ||
-      typeof botUsername !== 'string' || !/^[a-z][a-z0-9_]{4,31}$/i.test(botUsername) ||
-      !/^[1-9]\d*$/.test(botId) || !Number.isSafeInteger(Number(botId))) throw new Error('Invalid family group');
-  return { chatId, userIds: [...new Set<string>(userIds)], botUsername: botUsername.toLowerCase(), botId };
-}
-
-export function familyGroups(value: unknown, botId: string): FamilyGroup[] {
-  if (!Array.isArray(value)) throw new Error('Expected an array of family groups');
-  const groups = value.map(group => familyGroup(group, botId));
-  if (new Set(groups.map(group => group.chatId)).size !== groups.length ||
-      new Set(groups.map(group => group.botUsername)).size > 1) throw new Error('Conflicting family groups');
-  return groups;
-}
-
 export const familyRouteKey = (chatId: string, threadId: number | null) => `regular:${chatId}:${threadId ?? 'group'}`;
 const privateRouteKey = (chatId: string, threadId: number) => `private:${chatId}:${threadId}`;
 const validThreadId = (id: unknown): id is number => typeof id === 'number' && Number.isSafeInteger(id) && id > 0;

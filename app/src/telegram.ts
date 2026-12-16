@@ -2,11 +2,11 @@ import { telegramId } from './family.js';
 import type { Config, Dependencies } from './model.js';
 
 export function telegramTransport(
-  config: Pick<Config, 'allowedChat' | 'familyGroups'>,
+  config: Pick<Config, 'allowedChat'>,
   botToken: string,
   fetchTelegram: typeof fetch = fetch,
-): Pick<Dependencies, 'isPrivateFamilyChat' | 'privateTopicsEnabled' | 'sendTelegram' | 'answerGuestProbe' | 'sendGroupProbe'> {
-  async function request(method: 'getMe' | 'getChat' | 'sendMessage' | 'answerGuestQuery', body: Record<string, unknown>) {
+): Pick<Dependencies, 'isPrivateFamilyChat' | 'privateTopicsEnabled' | 'verifyGroup' | 'sendAdmin' | 'sendTelegram' | 'answerGuestProbe' | 'sendGroupProbe'> {
+  async function request(method: 'getMe' | 'getChat' | 'getChatMember' | 'sendMessage' | 'answerGuestQuery', body: Record<string, unknown>) {
     const response = await fetchTelegram(`https://api.telegram.org/bot${botToken}/${method}`, {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10_000),
       headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
@@ -16,17 +16,47 @@ export function telegramTransport(
     if (result.ok !== true || !result.result) throw new Error('Telegram API result unavailable');
     return result.result;
   }
-  const isFamilyChat = (chatId: string) => config.familyGroups?.some(group => group.chatId === chatId) === true;
+  const botId = botToken.split(':')[0]!;
+  function closedGroup(chat: Record<string, unknown>, chatId: string) {
+    return telegramId(chat.id) === chatId && (chat.type === 'group' || chat.type === 'supergroup') &&
+      !chat.username && (chat.active_usernames === undefined || (Array.isArray(chat.active_usernames) && chat.active_usernames.length === 0));
+  }
+
+  async function botInfo() {
+    const bot = await request('getMe', {});
+    if (telegramId(bot.id) !== botId || bot.is_bot !== true) throw new Error('Telegram bot identity unavailable');
+    return bot;
+  }
 
   async function privateTopicsEnabled() {
-    const bot = await request('getMe', {});
-    if (telegramId(bot.id) !== botToken.split(':')[0] || bot.is_bot !== true ||
-        typeof bot.has_topics_enabled !== 'boolean') throw new Error('Telegram topic mode unavailable');
+    const bot = await botInfo();
+    if (typeof bot.has_topics_enabled !== 'boolean') throw new Error('Telegram topic mode unavailable');
     return bot.has_topics_enabled;
   }
 
   return {
     privateTopicsEnabled,
+    async verifyGroup(chatId) {
+      if (!/^-[1-9]\d*$/.test(chatId) || !Number.isSafeInteger(Number(chatId))) return;
+      const chat = await request('getChat', { chat_id: chatId });
+      if (!closedGroup(chat, chatId)) return;
+      const [bot, member] = await Promise.all([
+        botInfo(), request('getChatMember', { chat_id: chatId, user_id: Number(botId) }),
+      ]);
+      const user = member.user as { id?: number; is_bot?: boolean } | undefined;
+      if (telegramId(user?.id) !== botId || user?.is_bot !== true ||
+          (!['creator', 'administrator', 'member'].includes(String(member.status)) &&
+           !(member.status === 'restricted' && member.is_member === true)) ||
+          typeof bot.username !== 'string' || !/^[a-z][a-z0-9_]{4,31}$/i.test(bot.username)) return;
+      return { botId, botUsername: bot.username.toLowerCase() };
+    },
+    async sendAdmin(messageId, text, threadId, markup) {
+      if (await privateTopicsEnabled() !== (threadId !== undefined)) throw new Error('Private chat topic mode changed');
+      await request('sendMessage', {
+        chat_id: config.allowedChat, text, message_thread_id: threadId, reply_markup: markup,
+        reply_parameters: { message_id: messageId, allow_sending_without_reply: false },
+      });
+    },
     async answerGuestProbe(queryId) {
       const text = 'Тест: получен guest_message';
       await request('answerGuestQuery', { guest_query_id: queryId, result: {
@@ -45,14 +75,12 @@ export function telegramTransport(
       });
     },
     async isPrivateFamilyChat(chatId, threadId) {
-      if (!isFamilyChat(chatId)) return false;
       const chat = await request('getChat', { chat_id: chatId });
-      return telegramId(chat.id) === chatId && (chat.type === 'group' || chat.type === 'supergroup') &&
-        (chat.is_forum === true) === (threadId !== null) &&
-        !chat.username && (chat.active_usernames === undefined || (Array.isArray(chat.active_usernames) && chat.active_usernames.length === 0));
+      return closedGroup(chat, chatId) && (chat.is_forum === true) === (threadId !== null);
     },
     async sendTelegram(chatId, messageId, text, threadId) {
-      const family = isFamilyChat(chatId);
+      // Group sends are authorized by the stored event and the live registry in the MCP handler.
+      const family = /^-[1-9]\d*$/.test(chatId) && Number.isSafeInteger(Number(chatId));
       if (!family && chatId !== config.allowedChat) throw new Error('Chat not allowed');
       if (!family && await privateTopicsEnabled() !== (threadId !== undefined)) throw new Error('Private chat topic mode changed');
       const result = await request('sendMessage', {

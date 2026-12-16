@@ -52,26 +52,30 @@ test('real Firestore transactions consume code and rotate refresh exactly once a
   }
 });
 
-test('Firestore family context is ordered within a topic and stores an expiry timestamp', { skip: !emulator, timeout: 60_000 }, async () => {
+test('Firestore group and private topic context is scoped and has TTL timestamps', { skip: !emulator, timeout: 60_000 }, async () => {
   assert.match(emulator!, /^(127\.0\.0\.1|localhost):[0-9]+$/);
   const db = new Firestore({ projectId: 'demo-telegram-dot-bridge' });
   const collection = 'family_test_' + randomUUID().replaceAll('-', '');
   const store = new FirestoreStore(db, collection);
   const now = Date.now();
   try {
-    for (const [id, timeline] of [['1', 'a:001'], ['2', 'a:002'], ['3', 'b:003'], ['4', 'a:004']] as const) {
+    for (const [id, timeline] of [['1', 'a:001'], ['2', 'a:002'], ['3', 'b:003'], ['4', 'a:004'], ['5', 'c:005'], ['6', 'c:006']] as const) {
       const eventId = `tg_${id}`;
+      const privateTopic = timeline.startsWith('c:');
       const message: Message = {
         eventId, updateId: Number(id), messageId: Number(id), timestamp: new Date(now).toISOString(),
-        chatId: '-1001234', userId: '123', owner: 'owner', text: 'test message',
+        chatId: privateTopic ? '123' : '-1001234', userId: '123', owner: 'owner', text: 'test message',
         createdAt: now, subscriptionId: 'sub', epoch: 'epoch', delivery: 'pending', attempts: 1,
-        family: { timeline, routeKey: 'regular:-1001234:71', threadId: 71 },
+        family: { timeline, routeKey: privateTopic ? 'private:123:71' : 'regular:-1001234:71', threadId: 71 },
       };
       await store.change<Message, void>(`event:${eventId}`, () => ({ value: message, result: undefined }));
     }
     assert.deepEqual((await store.familyHistory('a:000', 'a:004', 2)).map(message => message.eventId), ['tg_2', 'tg_1']);
-    const snapshot = await db.collection(collection).doc('event:tg_1').get();
-    assert.equal(snapshot.data()!.deleteAfter.toMillis(), now + 86_400_000);
+    assert.deepEqual((await store.familyHistory('c:000', 'c:006', 2)).map(message => message.eventId), ['tg_5']);
+    for (const id of ['1', '5']) {
+      const snapshot = await db.collection(collection).doc(`event:tg_${id}`).get();
+      assert.equal(snapshot.data()!.deleteAfter.toMillis(), now + 86_400_000);
+    }
   } finally {
     const docs = await db.collection(collection).get();
     await Promise.all(docs.docs.map(doc => doc.ref.delete()));

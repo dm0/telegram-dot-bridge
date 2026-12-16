@@ -7,7 +7,7 @@ import { callbackTransport, hash } from './security.js';
 import { googleIdentity } from './auth/google.js';
 import { oauthServer } from './auth/server.js';
 import { registeredClients } from './auth/clients.js';
-import { FAMILY_RETENTION, familyGroups } from './family.js';
+import { FAMILY_RETENTION } from './family.js';
 import { telegramTransport } from './telegram.js';
 import type { Config, Dependencies, Message, Store } from './model.js';
 
@@ -102,19 +102,13 @@ export async function readConfig(): Promise<RuntimeConfig> {
   const identityApiKey = required('IDENTITY_PLATFORM_API_KEY');
   const botToken = required('TELEGRAM_BOT_TOKEN');
   if (!/^\d+:[A-Za-z0-9_-]+$/.test(botToken)) throw new RuntimeConfigurationError('TELEGRAM_BOT_TOKEN', 'invalid');
-  const familySetting = configured('TELEGRAM_FAMILY_GROUPS');
   const guestMode = configured('TELEGRAM_GUEST_DIAGNOSTICS');
   if (guestMode && !['guest', 'compare', 'off'].includes(guestMode)) {
     throw new RuntimeConfigurationError('TELEGRAM_GUEST_DIAGNOSTICS', 'invalid');
   }
-  let groups: Config['familyGroups'];
-  if (familySetting) {
-    try { groups = familyGroups(JSON.parse(familySetting), botToken.split(':')[0]!); }
-    catch { throw new RuntimeConfigurationError('TELEGRAM_FAMILY_GROUPS', 'invalid'); }
-  }
   let guestDiagnostics: Config['guestDiagnostics'];
   if (guestMode === 'guest' || guestMode === 'compare') {
-    const botUsername = configured('TELEGRAM_GUEST_DIAGNOSTICS_BOT_USERNAME') ?? groups?.[0]?.botUsername;
+    const botUsername = configured('TELEGRAM_GUEST_DIAGNOSTICS_BOT_USERNAME');
     if (!botUsername || !/^[a-z][a-z0-9_]{4,31}$/i.test(botUsername)) {
       throw new RuntimeConfigurationError('TELEGRAM_GUEST_DIAGNOSTICS_BOT_USERNAME', botUsername ? 'invalid' : 'missing');
     }
@@ -128,7 +122,7 @@ export async function readConfig(): Promise<RuntimeConfig> {
   ]);
   return {
     publicUrl, allowedUser, allowedChat, telegramSecret, callbackHosts,
-    allowedSubject, identityApiKey, botToken, collection, project, region, familyGroups: groups,
+    allowedSubject, identityApiKey, botToken, collection, project, region, telegramBotId: botToken.split(':')[0]!,
     guestDiagnostics,
     identityProject: configured('IDENTITY_PLATFORM_PROJECT_ID') ?? project,
     queueId: configured('TASKS_QUEUE') ?? 'bridge-delivery',
@@ -157,7 +151,7 @@ export class FirestoreStore implements Store {
       const { value, result } = fn(snapshot.exists ? snapshot.data() as T : undefined);
       if (value !== undefined) {
         const data = JSON.parse(JSON.stringify(value));
-        if (key.startsWith('oauth:') || key.startsWith('telegram-probe:')) data.deleteAfter = new Date(data.expiresAt);
+        if (key.startsWith('oauth:') || key.startsWith('telegram-probe:') || key.startsWith('telegram-admin:')) data.deleteAfter = new Date(data.expiresAt);
         if (key.startsWith('event:') && data.family) data.deleteAfter = new Date(Math.max(data.createdAt, Date.parse(data.timestamp)) + FAMILY_RETENTION);
         transaction.set(reference, data);
       }

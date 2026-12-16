@@ -11,10 +11,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - Support exact subscriptions, separate recent context, and in-topic replies for confirmed topics in the owner's private Telegram chat.
 - Support multiple closed Telegram groups on one webhook with independent user allowlists and checked chat routes.
+- Manage groups and member access from the owner's Telegram chat with `/access`, using a native picker or exact IDs and an expiring confirmation.
 
 ### Changed
 
-- Configure groups with `TELEGRAM_FAMILY_GROUPS`, a JSON array. Replace the former `TELEGRAM_FAMILY_GROUP` setting during rollout.
+- Store the live group allowlist in Firestore. Register existing groups and users through `/access` after upgrading from environment-based configuration.
 
 ## [0.4.1] - 2026-12-16
 

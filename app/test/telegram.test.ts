@@ -8,7 +8,6 @@ test('Telegram API confirms family chat privacy and targets the original chat, t
   let requests = 0;
   const dependencies = telegramTransport({
     allowedChat: '123',
-    familyGroups: [{ chatId: groupId, userIds: ['456'], botUsername: 'family_test_bot', botId: '9000' }],
   }, '9000:test-token', async (url, options) => {
     requests++;
     url = String(url);
@@ -34,7 +33,7 @@ test('Telegram API confirms family chat privacy and targets the original chat, t
   assert.equal(await dependencies.isPrivateFamilyChat!(groupId, null), false);
   assert.equal(await dependencies.sendTelegram(groupId, 104, 'ответ семье', 71), 105);
   assert.equal(await dependencies.sendTelegram(groupId, 104, 'ответ в General', 1), 105);
-  await assert.rejects(dependencies.sendTelegram('-840', 104, 'blocked'));
+  await assert.rejects(dependencies.sendTelegram('840', 104, 'blocked'));
   assert.equal(requests, 5);
 });
 
@@ -85,4 +84,37 @@ test('Telegram private topic replies have an explicit topic and require the orig
     { chat_id: '123', text: 'plain',
       reply_parameters: { message_id: 44, allow_sending_without_reply: true }, link_preview_options: { is_disabled: true } },
   ]);
+});
+
+test('enrollment checks the exact closed chat and the bot membership with Telegram', async () => {
+  const chatId = '-1001234567890123';
+  let username: string | undefined;
+  let status = 'left';
+  let returnedChat = chatId;
+  const methods: string[] = [];
+  const telegram = telegramTransport({ allowedChat: '123' }, '9000:test-token', async (url, init) => {
+    const method = String(url).split('/').at(-1)!;
+    methods.push(method);
+    const body = JSON.parse(init?.body as string);
+    if (method === 'getChat') {
+      assert.equal(body.chat_id, chatId);
+      return Response.json({ ok: true, result: { id: Number(returnedChat), type: 'supergroup', username } });
+    }
+    if (method === 'getChatMember') {
+      assert.deepEqual(body, { chat_id: chatId, user_id: 9000 });
+      return Response.json({ ok: true, result: { status, user: { id: 9000, is_bot: true } } });
+    }
+    assert.equal(method, 'getMe');
+    return Response.json({ ok: true, result: { id: 9000, is_bot: true, username: 'Family_Test_Bot' } });
+  });
+  assert.equal(await telegram.verifyGroup!(chatId), undefined);
+  status = 'member';
+  assert.deepEqual(await telegram.verifyGroup!(chatId), { botId: '9000', botUsername: 'family_test_bot' });
+  methods.length = 0;
+  username = 'public_family';
+  assert.equal(await telegram.verifyGroup!(chatId), undefined);
+  assert.deepEqual(methods, ['getChat']);
+  username = undefined;
+  returnedChat = '-1009876543210123';
+  assert.equal(await telegram.verifyGroup!(chatId), undefined);
 });
