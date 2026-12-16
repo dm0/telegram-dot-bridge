@@ -45,7 +45,7 @@ async function fixture() {
   const deps: Dependencies = {
     store, now: () => now,
     async authenticate() { throw new Error('Not installed'); }, async checkSubscription() { return false; },
-    async authenticateTask() {}, async enqueue() {},
+    async authenticateTask() {}, async enqueue() { return 'queued'; },
     async postCallback(_url, body) { const data = JSON.parse(body); if (data.type === 'verification') return { status: 200, body: JSON.stringify({ challenge: data.challenge }) }; deliveries++; return { status: 202, body: '' }; },
     async sendTelegram(_chat, _message, text) { messages.push(text); return 5; },
   };

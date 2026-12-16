@@ -7,6 +7,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- Log whether the Telegram webhook delivered an MCP event directly, created a Cloud Tasks retry, or found a previously used task name.
+
 ## [0.4.0] - 2026-12-16
 
 ### Changed

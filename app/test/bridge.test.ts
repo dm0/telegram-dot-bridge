@@ -59,7 +59,11 @@ async function fixture(appConfig: Config = config) {
     async authenticate(token) { if (token !== 'owner-token') throw new Error('Bad token'); return { sub: 'owner', expiresAt: now + 3_600_000 }; },
     async checkSubscription() { return true; },
     async authenticateTask(token) { if (token !== 'task-token') throw new Error('Bad token'); },
-    async enqueue(eventId) { queue.add(eventId); },
+    async enqueue(eventId) {
+      if (queue.has(eventId)) return 'queue_already_exists';
+      queue.add(eventId);
+      return 'queued';
+    },
     async isPrivateFamilyChat(threadId) { return threadId !== null; },
     async sendTelegram(chat, message, text, threadId) { replies.push({ chat, message, text, ...(threadId === undefined ? {} : { threadId }) }); return 900; },
     async answerGuestProbe(queryId) { probeReplies.push(['guest', queryId]); },
@@ -223,7 +227,7 @@ test('guest-only diagnostics do not intercept regular Telegram messages', async 
   const regular = familyUpdate(f, 90);
   regular.message.text = '@family_test_bot тест';
   assert.equal((await f.telegram(regular)).status, 200);
-  assert.equal(logger.mock.callCount(), 0);
+  assert.deepEqual(logger.mock.calls.map(call => JSON.parse(call.arguments[0]).code), ['BRIDGE_TELEGRAM_DELIVERY']);
   assert.equal(f.deliveries.length, 1);
 });
 
@@ -503,6 +507,28 @@ test('enqueue failure is retried using the durable inbound record', async () => 
   assert.equal(f.deliveries.length, 0);
   assert.equal((await f.deliver()).status, 204);
   assert.equal(f.deliveries.length, 1);
+});
+
+test('Telegram webhook logs confirmed direct delivery and queue outcomes without message data', async t => {
+  const f = await fixture(); await f.subscribe();
+  const logger = t.mock.method(console, 'info', (_line: string) => undefined);
+  assert.equal((await f.telegram()).status, 200);
+  assert.equal((await f.telegram()).status, 200);
+  const queuedUpdate = f.update(43);
+  f.failNextDelivery();
+  const enqueue = f.deps.enqueue;
+  f.deps.enqueue = async () => { throw new Error('Queue unavailable'); };
+  assert.equal((await f.telegram(queuedUpdate)).status, 503);
+  f.deps.enqueue = enqueue;
+  assert.equal((await f.telegram(queuedUpdate)).status, 200);
+  assert.equal((await f.telegram(queuedUpdate)).status, 200);
+  assert.equal((await f.deliver('tg_43')).status, 204);
+  const code = 'BRIDGE_TELEGRAM_DELIVERY';
+  assert.deepEqual(logger.mock.calls.map(call => JSON.parse(call.arguments[0])), [
+    { code, eventId: 'tg_42', result: 'delivered_directly' },
+    { code, eventId: 'tg_43', result: 'queued' },
+    { code, eventId: 'tg_43', result: 'queue_already_exists' },
+  ]);
 });
 
 test('a concurrent Telegram retry leaves delivery with the first request', async () => {

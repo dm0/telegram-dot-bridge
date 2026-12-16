@@ -201,8 +201,10 @@ export function productionDependencies(config: RuntimeConfig): Dependencies {
             oidcToken: { serviceAccountEmail: taskCaller, audience: config.publicUrl },
           },
         } });
+        return 'queued';
       } catch (error) {
         if ((error as { code?: number }).code !== 6) throw error; // ALREADY_EXISTS is an ACK, not a second task.
+        return 'queue_already_exists';
       }
     },
     now: Date.now,

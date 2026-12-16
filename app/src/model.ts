@@ -40,7 +40,7 @@ export interface Dependencies {
   mountOAuth?(app: import('express').Express): void;
   authenticateTask(token: string): Promise<void>;
   postCallback(url: string, body: string, headers: Record<string, string>, signal?: AbortSignal): Promise<CallbackResponse>;
-  enqueue(eventId: string): Promise<void>;
+  enqueue(eventId: string): Promise<'queued' | 'queue_already_exists'>;
   sendTelegram(chatId: string, messageId: number, text: string, threadId?: number): Promise<number>;
   answerGuestProbe?(queryId: string): Promise<void>;
   sendGroupProbe?(chatId: string, messageId: number, threadId?: number): Promise<void>;

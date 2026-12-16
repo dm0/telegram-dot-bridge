@@ -104,7 +104,7 @@ export function createApp(config: Config, deps: Dependencies) {
     }, signal);
   }
 
-  async function deliverMessage(message: Message, signal?: AbortSignal): Promise<Message['delivery']> {
+  async function deliverMessage(message: Message, signal?: AbortSignal) {
     let state: Message['delivery'] = 'pending';
     try {
       const subscription = await deps.store.get<Subscription>(subscriptionKey(message.family?.routeKey));
@@ -123,9 +123,11 @@ export function createApp(config: Config, deps: Dependencies) {
       }
     } catch { /* Retry without logging secret-bearing errors. */ }
     if (state === 'pending' && message.attempts >= MAX_DELIVERY_ATTEMPTS) state = 'exhausted';
-    return deps.store.change<Message, Message['delivery']>(eventKey(message.eventId), current => {
-      if (!current || current.leaseToken !== message.leaseToken) return { value: undefined, result: current?.delivery ?? 'stopped' };
-      return { value: { ...current, delivery: state, leaseUntil: 0 }, result: state };
+    return deps.store.change<Message, { state: Message['delivery']; recorded: boolean }>(eventKey(message.eventId), current => {
+      if (!current || current.leaseToken !== message.leaseToken) {
+        return { value: undefined, result: { state: current?.delivery ?? 'stopped', recorded: false } };
+      }
+      return { value: { ...current, delivery: state, leaseUntil: 0 }, result: { state, recorded: true } };
     });
   }
 
@@ -393,12 +395,19 @@ export function createApp(config: Config, deps: Dependencies) {
       });
       let state = message.delivery;
       if (state === 'pending' && message.leaseToken === leaseToken) {
-        state = await deliverMessage(message, AbortSignal.timeout(DIRECT_CALLBACK_TIMEOUT));
+        const delivery = await deliverMessage(message, AbortSignal.timeout(DIRECT_CALLBACK_TIMEOUT));
+        state = delivery.state;
+        if (state === 'delivered' && delivery.recorded) {
+          console.info(JSON.stringify({ code: 'BRIDGE_TELEGRAM_DELIVERY', eventId, result: 'delivered_directly' }));
+        }
       } else if (state === 'pending' && (message.leaseUntil ?? 0) > deps.now()) {
         // The current sender still owns delivery. ACK only once it finishes or a task is queued.
         res.sendStatus(503); return;
       }
-      if (state === 'pending') await deps.enqueue(eventId);
+      if (state === 'pending') {
+        const result = await deps.enqueue(eventId);
+        console.info(JSON.stringify({ code: 'BRIDGE_TELEGRAM_DELIVERY', eventId, result }));
+      }
       res.status(200).json({ ok: true });
     } catch { res.sendStatus(503); }
   });
@@ -424,7 +433,7 @@ export function createApp(config: Config, deps: Dependencies) {
         return { value, result: value };
       });
       if (!message) { res.sendStatus(204); return; }
-      const state = await deliverMessage(message);
+      const { state } = await deliverMessage(message);
       res.sendStatus(state === 'pending' ? 503 : 204);
     } catch (error) { res.sendStatus(error instanceof Fault && error.code === -32602 ? 400 : 503); }
   });
