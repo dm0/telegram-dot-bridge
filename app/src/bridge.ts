@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import express from 'express';
+import packageInfo from '../package.json' with { type: 'json' };
 import { Webhook } from 'standardwebhooks';
 import { callbackUrl, equal, hash } from './security.js';
 import { Fault, type Config, type Dependencies, type Message, type Principal, type Subscription } from './model.js';
@@ -123,7 +124,7 @@ export function createApp(config: Config, deps: Dependencies) {
     switch (method) {
       case 'initialize': return {
         protocolVersion: ['2025-03-26', '2025-06-18', '2025-11-25'].includes(params.protocolVersion) ? params.protocolVersion : '2025-11-25',
-        capabilities: { tools: {}, events: {} }, serverInfo: { name: 'telegram-dot-bridge', version: '0.0.0' },
+        capabilities: { tools: {}, events: {} }, serverInfo: { name: 'telegram-dot-bridge', version: packageInfo.version },
       };
       case 'ping': return {};
       case 'events/list': return { events: [{

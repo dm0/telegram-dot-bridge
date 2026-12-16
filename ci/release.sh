@@ -12,8 +12,7 @@ mode=${1:-validate}
 
 for setting in RELEASE_PROJECT RELEASE_REGION RELEASE_FUNCTION RELEASE_RUNTIME \
   RELEASE_ENTRY_POINT RELEASE_SOURCE RELEASE_RUNTIME_SA RELEASE_FUNCTION_BUILD_SA \
-  RELEASE_STAGE_BUCKET RELEASE_ARTIFACT_REPOSITORY RELEASE_MAX_INSTANCES \
-  RELEASE_ENV_FILE; do
+  RELEASE_STAGE_BUCKET RELEASE_ARTIFACT_REPOSITORY RELEASE_MAX_INSTANCES; do
   [[ -n ${!setting:-} ]] || fail "Required build setting is empty: $setting"
 done
 
@@ -37,8 +36,12 @@ done
 [[ $RELEASE_SOURCE =~ ^[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*$ ]] || fail 'SOURCE_DIR must be a relative subdirectory.'
 [[ -d $RELEASE_SOURCE && ! -L $RELEASE_SOURCE ]] || fail 'Application source directory does not exist.'
 [[ -f $RELEASE_SOURCE/.gcloudignore ]] || fail 'Application must define its .gcloudignore before release.'
-[[ $RELEASE_ENV_FILE =~ ^deploy/[A-Za-z0-9._-]+\.json$ && -f $RELEASE_ENV_FILE ]] || fail 'Runtime JSON configuration is missing.'
-python3 ci/validate-env.py "$RELEASE_ENV_FILE" "$RELEASE_PROJECT" "$RELEASE_REGION"
+if [[ -n ${RELEASE_ENV_FILE:-} ]]; then
+  [[ $RELEASE_ENV_FILE =~ ^deploy/[A-Za-z0-9._-]+\.json$ && -f $RELEASE_ENV_FILE ]] || fail 'Runtime JSON configuration is missing.'
+  python3 ci/validate-env.py "$RELEASE_ENV_FILE" "$RELEASE_PROJECT" "$RELEASE_REGION"
+else
+  printf '%s\n' 'No runtime JSON selected; preserving existing runtime variables. Configure the function before enabling OAuth or Telegram.'
+fi
 
 if [[ $mode == validate ]]; then
   printf 'Validated release %s at %s.\n' "$RELEASE_TAG" "$RELEASE_COMMIT"
@@ -48,14 +51,19 @@ fi
 # Merge only the committed, non-secret settings. --env-vars-file would replace
 # operator-managed credentials as well. A structured flags file preserves commas
 # and quotes in JSON-valued settings such as MCP_OAUTH_CLIENTS without shell eval.
-release_env_flags=$(mktemp)
-trap 'rm -f -- "$release_env_flags"' EXIT
-python3 ci/validate-env.py "$RELEASE_ENV_FILE" "$RELEASE_PROJECT" "$RELEASE_REGION" "$release_env_flags"
+release_env_args=()
+if [[ -n ${RELEASE_ENV_FILE:-} ]]; then
+  release_env_flags=$(mktemp)
+  trap 'rm -f -- "$release_env_flags"' EXIT
+  python3 ci/validate-env.py "$RELEASE_ENV_FILE" "$RELEASE_PROJECT" "$RELEASE_REGION" "$release_env_flags"
+  release_env_args=("--flags-file=$release_env_flags")
+fi
 
 # Invocation IAM and credential values are managed manually on the function.
 # Google label values cannot contain dots, so record v1.2.3 as v1-2-3.
 gcloud functions deploy "$RELEASE_FUNCTION" \
   --quiet \
+  --format='value(serviceConfig.uri)' \
   --project="$RELEASE_PROJECT" \
   --region="$RELEASE_REGION" \
   --gen2 \
@@ -69,6 +77,6 @@ gcloud functions deploy "$RELEASE_FUNCTION" \
   --docker-repository="projects/$RELEASE_PROJECT/locations/$RELEASE_REGION/repositories/$RELEASE_ARTIFACT_REPOSITORY" \
   --min-instances=0 \
   --max-instances="$RELEASE_MAX_INSTANCES" \
-  --flags-file="$release_env_flags" \
+  "${release_env_args[@]}" \
   --update-labels="release=${RELEASE_TAG//./-},commit=$RELEASE_COMMIT" \
   --serve-all-traffic-latest-revision

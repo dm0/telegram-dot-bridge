@@ -48,6 +48,7 @@ class ReleasePipelineTest(unittest.TestCase):
             "_RUNTIME_SERVICE_ACCOUNT": "bridge-runtime@test-bridge-123.iam.gserviceaccount.com",
             "_FUNCTION_BUILD_SERVICE_ACCOUNT": "bridge-build@test-bridge-123.iam.gserviceaccount.com",
             "_STAGE_BUCKET": "test-bridge-123-source",
+            "_RUNTIME_ENV_FILE": "deploy/runtime.env.json",
         }
         self.record = self.workspace / "gcloud-calls.jsonl"
         self.flags_record = self.workspace / 'gcloud-flags.json'
@@ -123,6 +124,7 @@ class ReleasePipelineTest(unittest.TestCase):
             "--project=test-bridge-123", "--region=europe-west1", "--source=app",
             "--gen2", "--trigger-http", "--min-instances=0", "--max-instances=2",
             "--runtime=nodejs24", "--entry-point=bridge",
+            "--format=value(serviceConfig.uri)",
             "--service-account=bridge-runtime@test-bridge-123.iam.gserviceaccount.com",
             "--build-service-account=projects/test-bridge-123/serviceAccounts/bridge-build@test-bridge-123.iam.gserviceaccount.com",
             "--stage-bucket=test-bridge-123-source",
@@ -154,7 +156,7 @@ class ReleasePipelineTest(unittest.TestCase):
         self.assert_blocked("validate-release")
 
     def test_requires_each_deployment_parameter(self):
-        required = ["PROJECT_ID", "_REGION", "_RUNTIME", "_ENTRY_POINT", "_RUNTIME_SERVICE_ACCOUNT", "_FUNCTION_BUILD_SERVICE_ACCOUNT", "_STAGE_BUCKET", "_ARTIFACT_REPOSITORY", "_RUNTIME_ENV_FILE"]
+        required = ["PROJECT_ID", "_REGION", "_RUNTIME", "_ENTRY_POINT", "_RUNTIME_SERVICE_ACCOUNT", "_FUNCTION_BUILD_SERVICE_ACCOUNT", "_STAGE_BUCKET", "_ARTIFACT_REPOSITORY"]
         for key in required:
             with self.subTest(key=key):
                 original = self.values[key]
@@ -242,6 +244,20 @@ class ReleasePipelineTest(unittest.TestCase):
         flags = json.loads(self.flags_record.read_text())
         self.assertEqual(flags['--update-env-vars']['MCP_OAUTH_CLIENTS'], clients)
         self.assertFalse((self.workspace / 'injected').exists())
+
+    def test_bootstrap_deploy_needs_no_runtime_file_or_credentials(self):
+        self.values['_RUNTIME_ENV_FILE'] = self.config['substitutions']['_RUNTIME_ENV_FILE']
+        self.assertEqual(self.values['_RUNTIME_ENV_FILE'], '')
+        self.runtime_file.unlink()
+        step, result = self.run_pipeline()
+        self.assertEqual(step, 'complete', result.stderr)
+        args = json.loads(self.record.read_text().splitlines()[0])
+        self.assertFalse(any(arg.startswith(('--flags-file', '--env-vars', '--set-env', '--clear-env', '--update-env', '--remove-env')) or 'secrets' in arg for arg in args))
+        self.assertFalse(self.flags_record.exists())
+
+    def test_explicit_missing_runtime_file_fails_instead_of_silent_bootstrap(self):
+        self.runtime_file.unlink()
+        self.assert_blocked('validate-release')
 
 
 if __name__ == "__main__":

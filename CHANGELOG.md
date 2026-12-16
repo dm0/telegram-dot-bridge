@@ -1,0 +1,40 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-16
+
+Initial prototype release. Live Google sign-in and the complete Telegram-to-Dot
+flow still require deployment configuration and acceptance testing.
+
+### Added
+
+- HTTPS Telegram webhook restricted to one private chat and user, with webhook
+  secret verification and persistent update deduplication.
+- Authenticated MCP tools and MCP Events subscriptions, signed callback
+  verification, expiration, refresh, unsubscribe, and signing-key rotation.
+- Cloud Tasks delivery retries and Firestore subscription, event, and reply
+  state that survives function instance restarts.
+- Idempotent `send_reply` and conservative handling of unconfirmed Telegram
+  delivery to prevent automatic duplicate replies.
+- Identity Platform Google sign-in and a consent screen for a single authorized
+  UID, with PKCE S256, opaque access tokens, and rotating refresh-token families.
+- Cloud KMS encryption of subscription secrets and OAuth session credentials.
+- Cloud Build deployment to a second-generation HTTP function on `vX.Y.Z` tags.
+- Bootstrap deployment without a runtime JSON file, allowing the function URL
+  to be obtained before OAuth and Telegram configuration is complete.
+- Manually managed runtime credentials preserved across code deployments.
+- GCP setup documentation and HTTP, release-pipeline, and Firestore Emulator tests.
+
+### Security
+
+- Deployment output is restricted to the function URL to avoid printing manually
+  configured runtime credentials in Cloud Build logs.
+
+[Unreleased]: https://github.com/dm0/telegram-dot-bridge/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/dm0/telegram-dot-bridge/releases/tag/v0.1.0
