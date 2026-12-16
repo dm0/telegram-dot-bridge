@@ -11,19 +11,39 @@ import { registeredClients } from './auth/clients.js';
 import type { Config, Dependencies, Store } from './model.js';
 
 export class RuntimeConfigurationError extends Error {
-  constructor(readonly setting: string, readonly reason: 'missing' | 'invalid') {
+  constructor(readonly setting: string, readonly reason: 'missing' | 'invalid' | 'metadata_unavailable') {
     super(`Runtime setting ${setting} is ${reason}`);
   }
 }
 
-function required(name: string) {
+function configured(name: string) {
   const value = process.env[name];
-  if (!value?.trim()) throw new RuntimeConfigurationError(name, 'missing');
+  return value?.trim() ? value : undefined;
+}
+
+function required(name: string) {
+  const value = configured(name);
+  if (value === undefined) throw new RuntimeConfigurationError(name, 'missing');
   return value;
 }
 
-function publicOrigin() {
-  const value = required('PUBLIC_URL').replace(/\/$/, '');
+async function cloudRunMetadata(setting: string, path: string, format: RegExp): Promise<string> {
+  if (!process.env.K_SERVICE) throw new RuntimeConfigurationError(setting, 'missing');
+  try {
+    const response = await fetch(`http://metadata.google.internal/computeMetadata/v1/${path}`, {
+      headers: { 'Metadata-Flavor': 'Google' }, redirect: 'error', signal: AbortSignal.timeout(2_000),
+    });
+    if (!response.ok || response.headers.get('Metadata-Flavor') !== 'Google') throw new Error();
+    const value = (await response.text()).trim();
+    if (format.test(value)) return value;
+  } catch {
+    // Keep metadata and network details out of diagnostics.
+  }
+  throw new RuntimeConfigurationError(setting, 'metadata_unavailable');
+}
+
+function publicOrigin(origin: string) {
+  const value = origin.replace(/\/$/, '');
   const url = URL.parse(value);
   if (!url || url.protocol !== 'https:' || url.origin !== value) {
     throw new RuntimeConfigurationError('PUBLIC_URL', 'invalid');
@@ -38,8 +58,35 @@ function oauthClientsFromEnv() {
     throw new RuntimeConfigurationError('MCP_OAUTH_CLIENTS', 'invalid');
   }
 }
-export function readConfig(): Config {
-  const publicUrl = publicOrigin();
+interface RuntimeConfig extends Config {
+  project: string;
+  region: string;
+  queueId: string;
+  taskCaller: string;
+  kmsKey: string;
+  botToken: string;
+  collection: string;
+  database: string;
+}
+
+export async function readConfig(): Promise<RuntimeConfig> {
+  let regionMetadata: Promise<string> | undefined;
+  const cloudRunRegion = (setting: string) => regionMetadata ??= cloudRunMetadata(
+    setting, 'instance/region', /^projects\/\d+\/regions\/[a-z]+(?:-[a-z]+)+\d+$/,
+  ).then(value => value.slice(value.lastIndexOf('/') + 1));
+  let origin = configured('PUBLIC_URL');
+  if (origin === undefined) {
+    const service = process.env.K_SERVICE;
+    if (!service) throw new RuntimeConfigurationError('PUBLIC_URL', 'missing');
+    const [projectNumber, region] = await Promise.all([
+      cloudRunMetadata('PUBLIC_URL', 'project/numeric-project-id', /^[1-9]\d*$/),
+      cloudRunRegion('PUBLIC_URL'),
+    ]);
+    const hostname = `${service}-${projectNumber}`;
+    if (hostname.length > 63) throw new RuntimeConfigurationError('PUBLIC_URL', 'missing');
+    origin = `https://${hostname}.${region}.run.app`;
+  }
+  const publicUrl = publicOrigin(origin);
   const allowedUser = required('ALLOWED_TELEGRAM_USER_ID');
   const allowedChat = required('ALLOWED_TELEGRAM_CHAT_ID');
   const telegramSecret = required('TELEGRAM_WEBHOOK_SECRET');
@@ -51,10 +98,24 @@ export function readConfig(): Config {
   if (callbackHosts.some(host => !/^[a-z0-9.-]+$/.test(host) || !host.includes('.') || host.includes('..'))) {
     throw new RuntimeConfigurationError('CALLBACK_ALLOWED_HOSTS', 'invalid');
   }
+  const allowedSubject = required('ALLOWED_IDENTITY_UID');
+  const identityApiKey = required('IDENTITY_PLATFORM_API_KEY');
+  const botToken = required('TELEGRAM_BOT_TOKEN');
+  if (!/^\d+:[A-Za-z0-9_-]+$/.test(botToken)) throw new RuntimeConfigurationError('TELEGRAM_BOT_TOKEN', 'invalid');
+  const collection = process.env.STATE_COLLECTION ?? 'telegram_dot_bridge';
+  if (!/^[a-zA-Z0-9_-]+$/.test(collection)) throw new RuntimeConfigurationError('STATE_COLLECTION', 'invalid');
+  const [project, region] = await Promise.all([
+    configured('GCP_PROJECT_ID') ?? cloudRunMetadata('GCP_PROJECT_ID', 'project/project-id', /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/),
+    configured('TASKS_LOCATION') ?? cloudRunRegion('TASKS_LOCATION'),
+  ]);
   return {
     publicUrl, allowedUser, allowedChat, telegramSecret, callbackHosts,
-    allowedSubject: required('ALLOWED_IDENTITY_UID'), identityProject: required('IDENTITY_PLATFORM_PROJECT_ID'),
-    identityApiKey: required('IDENTITY_PLATFORM_API_KEY'),
+    allowedSubject, identityApiKey, botToken, collection, project, region,
+    identityProject: configured('IDENTITY_PLATFORM_PROJECT_ID') ?? project,
+    queueId: configured('TASKS_QUEUE') ?? 'bridge-delivery',
+    taskCaller: configured('TASK_CALLER_SERVICE_ACCOUNT') ?? `bridge-task-caller@${project}.iam.gserviceaccount.com`,
+    kmsKey: configured('SUBSCRIPTION_KMS_KEY') ?? `projects/${project}/locations/${region}/keyRings/bridge/cryptoKeys/subscriptions`,
+    database: process.env.FIRESTORE_DATABASE ?? '(default)',
     oauthClients: oauthClientsFromEnv(),
     origins: (process.env.MCP_ALLOWED_ORIGINS ?? 'https://chatgpt.com').split(','),
   };
@@ -81,17 +142,9 @@ export class FirestoreStore implements Store {
   }
 }
 
-export function productionDependencies(config: Config): Dependencies {
-  const project = required('GCP_PROJECT_ID');
-  const region = required('TASKS_LOCATION');
-  const queueId = required('TASKS_QUEUE');
-  const taskCaller = required('TASK_CALLER_SERVICE_ACCOUNT');
-  const kmsKey = required('SUBSCRIPTION_KMS_KEY');
-  const botToken = required('TELEGRAM_BOT_TOKEN');
-  if (!/^\d+:[A-Za-z0-9_-]+$/.test(botToken)) throw new RuntimeConfigurationError('TELEGRAM_BOT_TOKEN', 'invalid');
-  const collection = process.env.STATE_COLLECTION ?? 'telegram_dot_bridge';
-  if (!/^[a-zA-Z0-9_-]+$/.test(collection)) throw new RuntimeConfigurationError('STATE_COLLECTION', 'invalid');
-  const db = new Firestore({ projectId: project, databaseId: process.env.FIRESTORE_DATABASE ?? '(default)' });
+export function productionDependencies(config: RuntimeConfig): Dependencies {
+  const { project, region, queueId, taskCaller, kmsKey, botToken, collection, database } = config;
+  const db = new Firestore({ projectId: project, databaseId: database });
   const tasks = new CloudTasksClient();
   const kms = new KeyManagementServiceClient();
   const auth = new OAuth2Client();

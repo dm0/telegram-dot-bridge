@@ -7,6 +7,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Changed
+
+- Default to the Cloud Run project, region and deterministic URL, and use the documented names for the Cloud Tasks queue, task caller, and Cloud KMS key. Explicit runtime settings override these defaults.
+
 ## [0.1.3] - 2026-12-16
 
 ### Fixed

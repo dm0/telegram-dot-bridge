@@ -270,7 +270,8 @@ OAuth authorization server для MCP: Identity Platform ID token не подх�
 Внешний OAuth-провайдер и отдельный сервер авторизации больше не нужны.
 
 1. Выберите проект Identity Platform и включите в нём Identity Platform / Identity
-   Toolkit API. Обычно это проект самого моста; другой проект укажите явно.
+   Toolkit API. По умолчанию мост использует свой проект. Для другого проекта
+   задайте `IDENTITY_PLATFORM_PROJECT_ID`.
    Конфигурация и аккаунты Aqualyze не используются автоматически.
 2. В Identity Platform включите provider **Google**, укажите support email и
    добавьте hostname из `PUBLIC_URL` в **Authorized domains**.
@@ -288,7 +289,7 @@ OAuth authorization server для MCP: Identity Platform ID token не подх�
    через официальный клиентский пример Google sign-in из руководства ниже, либо
    используйте уже связанный Google account в этом проекте. Обычный **Add user**
    с email/password не связывает Google provider. В **Users** скопируйте UID в
-   `ALLOWED_IDENTITY_UID`, а ID проекта — в `IDENTITY_PLATFORM_PROJECT_ID`.
+   `ALLOWED_IDENTITY_UID`.
    UID нельзя заменять Google email или произвольным subject из другого проекта.
    Сервер разрешает только этот UID, verified email и provider `google.com`;
    tenants и вход по паролю не поддерживаются. `signInWithIdp` вызывается с
@@ -393,10 +394,34 @@ Cloud Build. Остальные задайте вручную на функци�
 некорректный файл останавливает сборку. Чтобы выполнить деплой целиком с ручными
 переменными, задайте пустое значение `_RUNTIME_ENV_FILE`.
 
+Явно заданные значения имеют приоритет. Для стандартной конфигурации можно
+оставить следующие переменные незаданными.
+
+| Runtime variable | Значение по умолчанию |
+| --- | --- |
+| `GCP_PROJECT_ID` | ID проекта сервиса из метаданных Cloud Run |
+| `TASKS_LOCATION` | Регион сервиса из метаданных Cloud Run |
+| `IDENTITY_PLATFORM_PROJECT_ID` | `GCP_PROJECT_ID` |
+| `TASKS_QUEUE` | `bridge-delivery` |
+| `TASK_CALLER_SERVICE_ACCOUNT` | `bridge-task-caller@<GCP_PROJECT_ID>.iam.gserviceaccount.com` |
+| `SUBSCRIPTION_KMS_KEY` | `projects/<GCP_PROJECT_ID>/locations/<TASKS_LOCATION>/keyRings/bridge/cryptoKeys/subscriptions` |
+| `PUBLIC_URL` | Детерминированный URL Cloud Run из имени сервиса, номера проекта и региона |
+| `FIRESTORE_DATABASE` | `(default)` |
+| `STATE_COLLECTION` | `telegram_dot_bridge` |
+| `MCP_ALLOWED_ORIGINS` | `https://chatgpt.com` |
+| `MCP_OAUTH_CLIENTS` | `[]` |
+| `CALLBACK_ALLOWED_HOSTS` | Пустой список, отклоняющий все адреса callback |
+
+Укажите `ALLOWED_TELEGRAM_USER_ID`, `ALLOWED_TELEGRAM_CHAT_ID`, `ALLOWED_IDENTITY_UID`
+и три значения из таблицы ручных переменных. Имена ресурсов по умолчанию
+предполагают, что очередь, сервисный аккаунт и ключ KMS уже созданы.
+[Метаданные Cloud Run](https://docs.cloud.google.com/run/docs/container-contract#metadata-server).
+
 `PUBLIC_URL` должен быть корневым HTTPS origin без пути: он используется как OAuth
 issuer. URL `cloudfunctions.net/FUNCTION_NAME` для OAuth discovery не подходит.
-Используйте Cloud Run URL функции или собственный HTTPS-домен. Для короткого имени
-сервиса Cloud Run имеет предсказуемый URL, доступный до первого деплоя:
+Укажите `PUBLIC_URL` явно, если используете собственный домен, отключили стандартные
+URL Cloud Run или у сервиса только недетерминированный URL. Для короткого имени
+сервиса детерминированный URL можно вычислить до первого деплоя:
 
 ```bash
 gcloud projects describe "$BRIDGE_PROJECT" --format='value(projectNumber)'

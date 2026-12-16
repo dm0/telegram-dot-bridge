@@ -3,31 +3,64 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { test } from 'node:test';
 
-test('function allows OAuth discovery without a callback allowlist and logs safe configuration diagnostics', async () => {
+test('function starts with Cloud Run defaults or explicit settings and logs safe configuration diagnostics', async () => {
   const script = `
+    import assert from 'node:assert/strict';
     import express from 'express';
+    import { readConfig } from './dist/src/gcp.js';
     import { bridge } from './dist/src/index.js';
+    const metadata = new Map([
+      ['project/project-id', 'deployment-project'],
+      ['project/numeric-project-id', '123456789012'],
+      ['instance/region', 'projects/123456789012/regions/us-central1'],
+    ]);
+    globalThis.fetch = async (url, options) => {
+      assert.equal(process.env.TEST_RUNTIME_MODE, 'defaults');
+      assert.equal(options.headers['Metadata-Flavor'], 'Google');
+      const base = 'http://metadata.google.internal/computeMetadata/v1/';
+      assert.ok(url.startsWith(base));
+      const value = metadata.get(url.slice(base.length));
+      assert.ok(value);
+      return new Response(value, { headers: { 'Metadata-Flavor': 'Google' } });
+    };
+    if (process.env.TEST_RUNTIME_MODE) {
+      const config = await readConfig();
+      assert.deepEqual({
+        project: config.project, region: config.region, identityProject: config.identityProject,
+        queueId: config.queueId, taskCaller: config.taskCaller, kmsKey: config.kmsKey,
+      }, process.env.TEST_RUNTIME_MODE === 'defaults' ? {
+        project: 'deployment-project', region: 'us-central1', identityProject: 'deployment-project',
+        queueId: 'bridge-delivery', taskCaller: 'bridge-task-caller@deployment-project.iam.gserviceaccount.com',
+        kmsKey: 'projects/deployment-project/locations/us-central1/keyRings/bridge/cryptoKeys/subscriptions',
+      } : {
+        project: 'test-project', region: 'europe-west1', identityProject: 'test-identity-project',
+        queueId: 'test-queue', taskCaller: 'tasks@test-project.iam.gserviceaccount.com', kmsKey: 'test-key',
+      });
+    }
     const app = express();
     app.all(/.*/, bridge);
     const server = app.listen(0, '127.0.0.1', () => console.log(server.address().port));
   `;
-  for (const [value, reason] of [
-    [undefined, 'missing'],
-    ['http://example.test/credential-marker', 'invalid'],
-    ['https://bridge.example.test', undefined],
-  ] as const) {
+  for (const { publicUrl, reason, mode, issuer } of [
+    { reason: 'missing' },
+    { publicUrl: 'http://example.test/credential-marker', reason: 'invalid' },
+    { publicUrl: 'https://bridge.example.test', issuer: 'https://bridge.example.test', mode: 'overrides' },
+    { issuer: 'https://telegram-dot-bridge-123456789012.us-central1.run.app', mode: 'defaults' },
+  ]) {
     const env: NodeJS.ProcessEnv = {
       ...process.env,
-      PUBLIC_URL: value,
+      PUBLIC_URL: publicUrl,
+      K_SERVICE: mode ? 'telegram-dot-bridge' : undefined,
+      TEST_RUNTIME_MODE: mode,
       ALLOWED_TELEGRAM_USER_ID: '123',
       ALLOWED_TELEGRAM_CHAT_ID: '123',
       TELEGRAM_WEBHOOK_SECRET: 'test-secret-placeholder-1234567890',
       TELEGRAM_BOT_TOKEN: '123:test-token',
       ALLOWED_IDENTITY_UID: 'test-user',
-      IDENTITY_PLATFORM_PROJECT_ID: 'test-project',
+      IDENTITY_PLATFORM_PROJECT_ID: 'test-identity-project',
       IDENTITY_PLATFORM_API_KEY: 'test-api-key',
       GCP_PROJECT_ID: 'test-project',
-      TASKS_LOCATION: 'us-central1',
+      TASKS_LOCATION: 'europe-west1',
       TASKS_QUEUE: 'test-queue',
       TASK_CALLER_SERVICE_ACCOUNT: 'tasks@test-project.iam.gserviceaccount.com',
       SUBSCRIPTION_KMS_KEY: 'test-key',
@@ -35,6 +68,10 @@ test('function allows OAuth discovery without a callback allowlist and logs safe
       MCP_OAUTH_CLIENTS: '[]',
     };
     delete env.CALLBACK_ALLOWED_HOSTS;
+    if (mode === 'defaults') {
+      for (const name of ['GCP_PROJECT_ID', 'TASKS_LOCATION', 'IDENTITY_PLATFORM_PROJECT_ID',
+        'TASKS_QUEUE', 'TASK_CALLER_SERVICE_ACCOUNT', 'SUBSCRIPTION_KMS_KEY']) delete env[name];
+    }
     const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
       env, stdio: ['ignore', 'pipe', 'pipe'], signal: AbortSignal.timeout(10_000),
     });
@@ -53,7 +90,7 @@ test('function allows OAuth discovery without a callback allowlist and logs safe
         assert.equal(await discovery.text(), 'Service Unavailable');
       } else {
         assert.equal(discovery.status, 200);
-        assert.equal((await discovery.json()).issuer, value);
+        assert.equal((await discovery.json()).issuer, issuer);
       }
     } finally {
       child.kill();
