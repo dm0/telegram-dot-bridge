@@ -1623,3 +1623,99 @@ test('background delivery is atomic, bounded and cannot resume after its timesta
   assert.equal((await f.call(route, id, 'slow')).error.code, -32602);
   assert.equal(f.sent.length, 7);
 });
+
+test('subscription send is discoverable and rejects an active route with no live status provider', async () => {
+  const f = await backgroundFixture();
+  delete f.deps.confirmBackgroundSubscription;
+  await f.restart();
+  assert.ok((await f.subscribe()).result.id);
+  const tools = (await f.rpc('tools/list')).result.tools;
+  assert.ok(tools.some((tool: { name: string }) => tool.name === 'send_subscribed_message'));
+  const outcome = await f.call('private:123:chat', f.deliveryId());
+  assert.equal(outcome.error.code, -32602);
+  assert.deepEqual(outcome.error.data, { reason: 'subscription_status_unconfirmed' });
+  assert.equal([...f.store.values.keys()].some(key => key.startsWith('background-delivery:')), false);
+  assert.equal(f.sent.length, 0);
+});
+
+test('a lone group bot mention resolves the earlier cedar reply separately from pine history', async () => {
+  const f = await fixture(config, [family]);
+  assert.ok((await subscribeFamily(f)).result.id);
+  const key = `subscription:${routeFor(71)}`;
+  const existing = await f.store.get<Subscription>(key);
+  const source = familyUpdate(f, 1901);
+  source.message.text = 'кедр';
+  source.message.entities = [];
+  await f.telegram(source); // A regular group message is not stored in history.
+  f.advance(1);
+  const newer = familyUpdate(f, 1902);
+  newer.message.text = '@family_test_bot сосна';
+  await f.telegram(newer);
+  f.advance(1);
+  const mention = familyUpdate(f, 1903);
+  await f.telegram({ ...mention, message: { ...mention.message, text: '@family_test_bot', reply_to_message: source.message } });
+
+  const event = JSON.parse(f.deliveries[1]!.body);
+  assert.equal(f.deliveries.length, 2);
+  assert.equal(event.name, 'telegram.message.received');
+  assert.equal(event.data.text, '@family_test_bot');
+  assert.equal(event.data.has_reply_context, true);
+  assert.doesNotMatch(f.deliveries[1]!.body, /кедр|сосна|reply_context":\s*\{/);
+  assert.equal(await f.store.get('event:tg_1901'), undefined);
+  assert.deepEqual(await f.store.get<Subscription>(key), existing);
+
+  const schema = (await f.rpc('events/list')).result.events[0].payloadSchema;
+  assert.equal(schema.additionalProperties, false);
+  assert.equal(schema.properties.has_reply_context.type, 'boolean');
+  assert.equal(schema.required.includes('has_reply_context'), false);
+  for (const property of Object.keys(event.data)) assert.ok(property in schema.properties);
+  const tools = (await f.rpc('tools/list')).result.tools;
+  const tool = tools.find((item: { name: string }) => item.name === 'get_message');
+  assert.equal(tools.some((item: { name: string }) => item.name === 'send_subscribed_message'), false);
+  assert.deepEqual(tool.outputSchema.properties.reply_context.required, ['message_id', 'user_id']);
+  assert.equal(tool.outputSchema.required.includes('reply_context'), false);
+
+  const read = (await f.rpc('tools/call', { name: 'get_message', arguments: { event_id: event.eventId } })).result;
+  assert.deepEqual(JSON.parse(read.content[0].text), read.structuredContent);
+  assert.deepEqual(read.structuredContent.reply_context, { message_id: 1901, user_id: '456', text: 'кедр' });
+  assert.deepEqual(read.structuredContent.history.map((entry: Message) => entry.text), ['@family_test_bot сосна']);
+});
+
+test('unavailable reply references omit the hint and never expose their text', async () => {
+  const f = await fixture(config, [family]);
+  assert.ok((await subscribeFamily(f)).result.id);
+  const source = { ...familyUpdate(f, 1920).message, text: 'скрытый кедр' };
+  for (const [id, reference] of [
+    [1921, undefined], [1922, { ...source, message_thread_id: 72 }],
+    [1923, { ...source, from: { id: 123456789, is_bot: false } }],
+  ] as const) {
+    const mention = familyUpdate(f, id);
+    await f.telegram({ ...mention, message: { ...mention.message, text: '@family_test_bot', reply_to_message: reference } });
+    const webhook = f.deliveries.at(-1)!;
+    assert.equal(JSON.parse(webhook.body).data.event_id, `tg_${id}`);
+    assert.equal(JSON.parse(webhook.body).data.has_reply_context, undefined);
+    assert.doesNotMatch(webhook.body, /скрытый кедр/);
+    const read = (await f.rpc('tools/call', { name: 'get_message', arguments: { event_id: `tg_${id}` } })).result;
+    assert.equal(read.structuredContent.reply_context, undefined);
+    assert.doesNotMatch(JSON.stringify(read), /скрытый кедр/);
+  }
+
+  const queued = familyUpdate(f, 1924);
+  const update = { ...queued, message: {
+    ...queued.message, from: { id: 457, is_bot: false }, text: '@family_test_bot', reply_to_message: source,
+  } };
+  f.failNextDelivery();
+  await f.telegram(update);
+  assert.ok(f.queue.has('tg_1924'));
+  await f.store.change<GroupAccess, void>('telegram-group-access', current => ({
+    value: { ...current!, groups: [{ ...family, userIds: ['457'] }] }, result: undefined,
+  }));
+  assert.equal((await f.deliver('tg_1924')).status, 204);
+  const webhook = f.deliveries.at(-1)!;
+  assert.equal(JSON.parse(webhook.body).data.event_id, 'tg_1924');
+  assert.equal(JSON.parse(webhook.body).data.has_reply_context, undefined);
+  assert.doesNotMatch(webhook.body, /скрытый кедр/);
+  const read = (await f.rpc('tools/call', { name: 'get_message', arguments: { event_id: 'tg_1924' } })).result;
+  assert.equal(read.structuredContent.reply_context, undefined);
+  assert.doesNotMatch(JSON.stringify(read), /скрытый кедр/);
+});

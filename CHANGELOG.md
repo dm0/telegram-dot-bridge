@@ -7,9 +7,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-16
+
 ### Added
 
-- Prepare idempotent background Telegram sends to an exact subscribed route. Keep the tool unavailable until the event consumer can confirm that a subscription is currently running.
+- Advertise `send_subscribed_message` for idempotent background sends to an exact subscribed route. Reject delivery until the consumer can confirm the subscription is currently running.
+- Describe the immediate Telegram reply reference in `get_message` and add an optional `has_reply_context` event hint without exposing quoted text in webhooks.
 
 ## [0.8.0] - 2026-12-16
 
@@ -164,7 +167,8 @@ flow still require deployment configuration and acceptance testing.
 - Deployment output is restricted to the function URL to avoid printing manually
   configured runtime credentials in Cloud Build logs.
 
-[Unreleased]: https://github.com/dm0/telegram-dot-bridge/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/dm0/telegram-dot-bridge/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/dm0/telegram-dot-bridge/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/dm0/telegram-dot-bridge/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/dm0/telegram-dot-bridge/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/dm0/telegram-dot-bridge/compare/v0.5.0...v0.6.0
