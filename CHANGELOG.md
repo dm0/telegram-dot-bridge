@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-16
+
 ### Changed
 
 - Keep Telegram event discovery stable and allow subscriptions to any verified topic in the authorized family forum. Legacy `threadIds` settings are ignored and existing subscription keys are preserved.
@@ -112,7 +114,8 @@ flow still require deployment configuration and acceptance testing.
 - Deployment output is restricted to the function URL to avoid printing manually
   configured runtime credentials in Cloud Build logs.
 
-[Unreleased]: https://github.com/dm0/telegram-dot-bridge/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/dm0/telegram-dot-bridge/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/dm0/telegram-dot-bridge/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/dm0/telegram-dot-bridge/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/dm0/telegram-dot-bridge/compare/v0.1.6...v0.2.0
 [0.1.6]: https://github.com/dm0/telegram-dot-bridge/compare/v0.1.5...v0.1.6
