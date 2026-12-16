@@ -10,7 +10,7 @@ export interface Reply {
   messageId?: number; text?: string;
 }
 export interface FamilyGroup {
-  chatId: string; userIds: string[]; botUsername: string; botId: string; threadIds: (number | null)[];
+  chatId: string; userIds: string[]; botUsername: string; botId: string;
 }
 export interface FamilyContext {
   timeline: string; routeKey: string;
@@ -44,7 +44,7 @@ export interface Dependencies {
   sendTelegram(chatId: string, messageId: number, text: string, threadId?: number): Promise<number>;
   answerGuestProbe?(queryId: string): Promise<void>;
   sendGroupProbe?(chatId: string, messageId: number, threadId?: number): Promise<void>;
-  isPrivateFamilyChat?(): Promise<boolean>;
+  isPrivateFamilyChat?(threadId: number | null): Promise<boolean>;
   now(): number;
 }
 export interface Config {

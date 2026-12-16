@@ -34,11 +34,11 @@ export function telegramTransport(
         reply_parameters: { message_id: messageId, allow_sending_without_reply: false },
       });
     },
-    async isPrivateFamilyChat() {
+    async isPrivateFamilyChat(threadId) {
       if (!config.family) return false;
       const chat = await request('getChat', { chat_id: config.family.chatId });
       return telegramId(chat.id) === config.family.chatId && (chat.type === 'group' || chat.type === 'supergroup') &&
-        (chat.is_forum === true) === !config.family.threadIds.includes(null) &&
+        (chat.is_forum === true) === (threadId !== null) &&
         !chat.username && (chat.active_usernames === undefined || (Array.isArray(chat.active_usernames) && chat.active_usernames.length === 0));
     },
     async sendTelegram(chatId, messageId, text, threadId) {

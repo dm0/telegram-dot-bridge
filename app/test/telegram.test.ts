@@ -8,7 +8,7 @@ test('Telegram API confirms family chat privacy and targets the original chat, t
   let requests = 0;
   const dependencies = telegramTransport({
     allowedChat: '123',
-    family: { chatId: groupId, userIds: ['456'], botUsername: 'family_test_bot', botId: '9000', threadIds: [71, 1] },
+    family: { chatId: groupId, userIds: ['456'], botUsername: 'family_test_bot', botId: '9000' },
   }, '9000:test-token', async (url, options) => {
     requests++;
     url = String(url);
@@ -22,18 +22,20 @@ test('Telegram API confirms family chat privacy and targets the original chat, t
     }
     assert.ok(url.endsWith('/sendMessage'));
     assert.deepEqual(request, {
-      chat_id: groupId, text: 'ответ семье', message_thread_id: 71,
+      chat_id: groupId, text: 'ответ семье', ...(request.text === 'ответ семье' ? { message_thread_id: 71 } : { text: 'ответ в General' }),
       reply_parameters: { message_id: 104, allow_sending_without_reply: false },
       link_preview_options: { is_disabled: true },
     });
     return Response.json({ ok: true, result: { message_id: 105 } });
   });
-  assert.equal(await dependencies.isPrivateFamilyChat!(), false);
+  assert.equal(await dependencies.isPrivateFamilyChat!(71), false);
   activeUsernames = [];
-  assert.equal(await dependencies.isPrivateFamilyChat!(), true);
+  assert.equal(await dependencies.isPrivateFamilyChat!(71), true);
+  assert.equal(await dependencies.isPrivateFamilyChat!(null), false);
   assert.equal(await dependencies.sendTelegram(groupId, 104, 'ответ семье', 71), 105);
+  assert.equal(await dependencies.sendTelegram(groupId, 104, 'ответ в General', 1), 105);
   await assert.rejects(dependencies.sendTelegram('-840', 104, 'blocked'));
-  assert.equal(requests, 3);
+  assert.equal(requests, 5);
 });
 
 test('diagnostic replies use the guest query or the original regular topic with fixed text', async () => {

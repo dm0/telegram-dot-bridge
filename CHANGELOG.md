@@ -7,6 +7,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Changed
+
+- Keep Telegram event discovery stable and allow subscriptions to any verified topic in the authorized family forum. Legacy `threadIds` settings are ignored and existing subscription keys are preserved.
+
 ## [0.3.0] - 2026-12-16
 
 ### Added

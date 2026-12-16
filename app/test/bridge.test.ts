@@ -5,6 +5,8 @@ import { afterEach, test } from 'node:test';
 import { createServer, type Server } from 'node:http';
 import { Webhook } from 'standardwebhooks';
 import { createApp } from '../src/bridge.js';
+import { familyGroup } from '../src/family.js';
+import { hash } from '../src/security.js';
 import type { Config, Dependencies, Message, Store, Subscription } from '../src/model.js';
 
 // Transactional durable-store stand-in shared by independently created app instances.
@@ -58,7 +60,7 @@ async function fixture(appConfig: Config = config) {
     async checkSubscription() { return true; },
     async authenticateTask(token) { if (token !== 'task-token') throw new Error('Bad token'); },
     async enqueue(eventId) { queue.add(eventId); },
-    async isPrivateFamilyChat() { return true; },
+    async isPrivateFamilyChat(threadId) { return threadId !== null; },
     async sendTelegram(chat, message, text, threadId) { replies.push({ chat, message, text, ...(threadId === undefined ? {} : { threadId }) }); return 900; },
     async answerGuestProbe(queryId) { probeReplies.push(['guest', queryId]); },
     async sendGroupProbe(chatId, messageId, threadId) { probeReplies.push(['regular', chatId, messageId, threadId]); },
@@ -139,7 +141,7 @@ test('unauthorized webhook, user, chat, bot, group and stale updates produce no 
   assert.equal(f.store.values.size, 1);
 });
 
-const family = { chatId: '-1001234567890123', userIds: ['456', '457'], botId: '9000', botUsername: 'family_test_bot', threadIds: [71, 72] };
+const family = { chatId: '-1001234567890123', userIds: ['456', '457'], botId: '9000', botUsername: 'family_test_bot' };
 const familyConfig = { ...config, family };
 const routeFor = (thread: number | 'group') => `regular:${family.chatId}:${thread}`;
 const familyUpdate = (f: Awaited<ReturnType<typeof fixture>>, id: number, thread = 71) => ({
@@ -244,8 +246,6 @@ test('guest probes require an exact mention and a guest query, and do not retry 
 
 test('family mentions and commands use their own subscription, topic context and reply destination', async () => {
   const f = await fixture(familyConfig);
-  const list = await f.rpc('events/list');
-  assert.deepEqual(list.result.events[0].inputSchema.properties.chat_id.enum, ['123', family.chatId]);
   assert.ok((await f.subscribe()).result.id);
   const authenticate = f.deps.authenticate;
   f.deps.authenticate = async token => token === 'topic-72-token'
@@ -321,6 +321,58 @@ test('family mentions and commands use their own subscription, topic context and
   assert.equal(f.deliveries.at(-1)!.url, 'https://callback.example/family/72');
 });
 
+test('topic changes leave event discovery unchanged and old subscription documents renew in place', async () => {
+  const oldConfig = { chatId: family.chatId, userIds: family.userIds, botUsername: family.botUsername, threadIds: [71] };
+  assert.deepEqual(familyGroup(oldConfig, family.botId), family);
+  const f = await fixture({ ...config, family: familyGroup(oldConfig, family.botId) });
+  const privateOnly = await fixture();
+  const originalSchema = (await f.rpc('events/list')).result.events;
+  assert.deepEqual(originalSchema, (await privateOnly.rpc('events/list')).result.events);
+  assert.equal(originalSchema[0].inputSchema.properties.chat_id.enum, undefined);
+  assert.equal(originalSchema[0].inputSchema.properties.route_key.enum, undefined);
+
+  for (const { key, chat, url, route } of [
+    { key: 'subscription', chat: config.allowedChat, url: 'https://callback.example/dot', route: undefined },
+    { key: `subscription:${routeFor(71)}`, chat: family.chatId, url: 'https://callback.example/family/71', route: routeFor(71) },
+  ]) {
+    const id = `sub_${hash(JSON.stringify(['owner', url, 'telegram.message.received', { chat_id: chat, route_key: route }]))}`;
+    await f.store.change<Subscription, void>(key, () => ({ result: undefined, value: {
+      id, epoch: 'existing-epoch', owner: 'owner', chatId: chat, url, secret: f.signingKey,
+      expiresAt: Date.now() + 10_000, verifiedUntil: Date.now() + 10_000, active: true,
+      ...(route ? { routeKey: route } : {}),
+    } }));
+    const renewed = route ? await subscribeFamily(f, 71) : await f.subscribe();
+    assert.equal(renewed.result.id, id);
+    assert.equal((await f.store.get<Subscription>(key))!.epoch, 'existing-epoch');
+  }
+
+  await f.telegram(familyUpdate(f, 65, 900));
+  assert.equal(await f.store.get('event:tg_65'), undefined);
+  assert.ok((await subscribeFamily(f, 900)).result.id);
+  await f.telegram(familyUpdate(f, 66, 900));
+  assert.equal(f.deliveries[0]?.url, 'https://callback.example/family/900');
+  assert.deepEqual((await f.rpc('events/list')).result.events, originalSchema);
+});
+
+test('subscription route must match the authorized chat, canonical syntax and actual group mode', async () => {
+  const f = await fixture(familyConfig);
+  const delivery = { mode: 'webhook', url: 'https://callback.example/family', secret: f.signingKey };
+  for (const args of [
+    { chat_id: family.chatId, route_key: routeFor('group') },
+    { chat_id: family.chatId, route_key: `regular:${family.chatId}:*` },
+    { chat_id: family.chatId, route_key: `regular:${family.chatId}:071` },
+    { chat_id: family.chatId, route_key: `regular:${family.chatId}:9007199254740992` },
+    { chat_id: family.chatId, route_key: 'regular:-123:71' },
+    { chat_id: '-123', route_key: 'regular:-123:71' },
+    { chat_id: config.allowedChat, route_key: routeFor(71) },
+  ]) {
+    assert.equal((await f.rpc('events/subscribe', { name: 'telegram.message.received', arguments: args, delivery })).error.code, -32602);
+  }
+  f.deps.isPrivateFamilyChat = async () => false;
+  assert.equal((await subscribeFamily(f)).error.code, -32602);
+  assert.equal(f.store.values.size, 0);
+});
+
 test('family ingestion drops unverified guests, public chats, outsiders, background text and foreign references', async () => {
   const f = await fixture(familyConfig);
   assert.ok((await subscribeFamily(f)).result.id);
@@ -354,16 +406,20 @@ test('family ingestion drops unverified guests, public chats, outsiders, backgro
 });
 
 test('General requires a verified forum thread and the plain-group route accepts only a non-forum message', async () => {
-  const forum = await fixture({ ...config, family: { ...family, threadIds: [1] } });
+  const forum = await fixture(familyConfig);
   assert.ok((await subscribeFamily(forum, 1)).result.id);
   const general = familyUpdate(forum, 60, 1);
   const { message_thread_id: _thread, is_topic_message: _topic, ...noThread } = general.message;
   await forum.telegram({ update_id: 59, message: noThread });
+  await forum.telegram({ update_id: 58, message: { ...noThread, message_thread_id: 1 } });
   await forum.telegram(general);
   assert.equal(await forum.store.get('event:tg_59'), undefined);
+  assert.equal(await forum.store.get('event:tg_58'), undefined);
   assert.equal(JSON.parse(forum.deliveries[0]!.body).data.route_key, routeFor(1));
 
-  const plain = await fixture({ ...config, family: { ...family, threadIds: [null] } });
+  const plain = await fixture(familyConfig);
+  plain.deps.isPrivateFamilyChat = async threadId => threadId === null;
+  assert.equal((await subscribeFamily(plain, 1)).error.code, -32602);
   assert.ok((await subscribeFamily(plain, 'group')).result.id);
   await plain.telegram(general);
   await plain.telegram({ update_id: 61, message: { ...noThread, chat: { ...noThread.chat, is_forum: false } } });
