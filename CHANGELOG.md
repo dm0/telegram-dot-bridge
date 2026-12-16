@@ -7,6 +7,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- Allow OAuth discovery and sign-in before the MCP Events callback allowlist is configured. An empty allowlist rejects all callback destinations.
+
 ## [0.1.2] - 2026-12-16
 
 ### Fixed

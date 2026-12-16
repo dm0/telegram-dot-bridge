@@ -43,7 +43,8 @@ export function readConfig(): Config {
   const allowedUser = required('ALLOWED_TELEGRAM_USER_ID');
   const allowedChat = required('ALLOWED_TELEGRAM_CHAT_ID');
   const telegramSecret = required('TELEGRAM_WEBHOOK_SECRET');
-  const callbackHosts = required('CALLBACK_ALLOWED_HOSTS').split(',').map(host => host.trim());
+  const callbackAllowlist = process.env.CALLBACK_ALLOWED_HOSTS?.trim();
+  const callbackHosts = callbackAllowlist ? callbackAllowlist.split(',').map(host => host.trim()) : [];
   if (!/^[1-9][0-9]*$/.test(allowedUser)) throw new RuntimeConfigurationError('ALLOWED_TELEGRAM_USER_ID', 'invalid');
   if (!/^[1-9][0-9]*$/.test(allowedChat)) throw new RuntimeConfigurationError('ALLOWED_TELEGRAM_CHAT_ID', 'invalid');
   if (!/^[A-Za-z0-9_-]{32,256}$/.test(telegramSecret)) throw new RuntimeConfigurationError('TELEGRAM_WEBHOOK_SECRET', 'invalid');
