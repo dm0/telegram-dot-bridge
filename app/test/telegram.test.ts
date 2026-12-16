@@ -35,3 +35,25 @@ test('Telegram API confirms family chat privacy and targets the original chat, t
   await assert.rejects(dependencies.sendTelegram('-840', 104, 'blocked'));
   assert.equal(requests, 3);
 });
+
+test('diagnostic replies use the guest query or the original regular topic with fixed text', async () => {
+  const chatId = '-1001234';
+  const calls: { method: string; body: unknown }[] = [];
+  const telegram = telegramTransport({ allowedChat: '123' }, '9000:test-token', async (input, init) => {
+    const method = new URL(String(input)).pathname.split('/').at(-1)!;
+    calls.push({ method, body: JSON.parse(init?.body as string) });
+    return Response.json({ ok: true, result: { id: Number(chatId), type: 'supergroup', is_forum: true } });
+  });
+  await telegram.answerGuestProbe!('opaque-query');
+  await telegram.sendGroupProbe!(chatId, 12, 71);
+  assert.deepEqual(calls, [
+    { method: 'answerGuestQuery', body: { guest_query_id: 'opaque-query', result: {
+      type: 'article', id: 'guest-diagnostics', title: 'Тест: получен guest_message',
+      input_message_content: { message_text: 'Тест: получен guest_message' },
+    } } },
+    { method: 'getChat', body: { chat_id: chatId } },
+    { method: 'sendMessage', body: { chat_id: chatId, message_thread_id: 71, text: 'Тест: получен message',
+      reply_parameters: { message_id: 12, allow_sending_without_reply: false },
+    } },
+  ]);
+});

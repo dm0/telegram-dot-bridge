@@ -5,8 +5,8 @@ export function telegramTransport(
   config: Pick<Config, 'allowedChat' | 'family'>,
   botToken: string,
   fetchTelegram: typeof fetch = fetch,
-): Pick<Dependencies, 'isPrivateFamilyChat' | 'sendTelegram'> {
-  async function request(method: 'getChat' | 'sendMessage', body: Record<string, unknown>) {
+): Pick<Dependencies, 'isPrivateFamilyChat' | 'sendTelegram' | 'answerGuestProbe' | 'sendGroupProbe'> {
+  async function request(method: 'getChat' | 'sendMessage' | 'answerGuestQuery', body: Record<string, unknown>) {
     const response = await fetchTelegram(`https://api.telegram.org/bot${botToken}/${method}`, {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10_000),
       headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
@@ -17,6 +17,23 @@ export function telegramTransport(
     return result.result;
   }
   return {
+    async answerGuestProbe(queryId) {
+      const text = 'Тест: получен guest_message';
+      await request('answerGuestQuery', { guest_query_id: queryId, result: {
+        type: 'article', id: 'guest-diagnostics', title: text, input_message_content: { message_text: text },
+      } });
+    },
+    async sendGroupProbe(chatId, messageId, threadId) {
+      const chat = await request('getChat', { chat_id: chatId });
+      if (telegramId(chat.id) !== chatId || (chat.type !== 'group' && chat.type !== 'supergroup') ||
+          (chat.is_forum === true) !== (threadId !== undefined) || chat.username ||
+          (chat.active_usernames !== undefined && (!Array.isArray(chat.active_usernames) || chat.active_usernames.length))) return;
+      await request('sendMessage', {
+        chat_id: chatId, text: 'Тест: получен message',
+        ...(threadId !== undefined && threadId !== 1 ? { message_thread_id: threadId } : {}),
+        reply_parameters: { message_id: messageId, allow_sending_without_reply: false },
+      });
+    },
     async isPrivateFamilyChat() {
       if (!config.family) return false;
       const chat = await request('getChat', { chat_id: config.family.chatId });

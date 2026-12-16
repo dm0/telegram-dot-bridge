@@ -103,10 +103,22 @@ export async function readConfig(): Promise<RuntimeConfig> {
   const botToken = required('TELEGRAM_BOT_TOKEN');
   if (!/^\d+:[A-Za-z0-9_-]+$/.test(botToken)) throw new RuntimeConfigurationError('TELEGRAM_BOT_TOKEN', 'invalid');
   const familySetting = configured('TELEGRAM_FAMILY_GROUP');
+  const guestMode = configured('TELEGRAM_GUEST_DIAGNOSTICS');
+  if (guestMode && !['guest', 'compare', 'off'].includes(guestMode)) {
+    throw new RuntimeConfigurationError('TELEGRAM_GUEST_DIAGNOSTICS', 'invalid');
+  }
   let family: Config['family'];
   if (familySetting) {
     try { family = familyGroup(JSON.parse(familySetting), botToken.split(':')[0]!); }
     catch { throw new RuntimeConfigurationError('TELEGRAM_FAMILY_GROUP', 'invalid'); }
+  }
+  let guestDiagnostics: Config['guestDiagnostics'];
+  if (guestMode === 'guest' || guestMode === 'compare') {
+    const botUsername = configured('TELEGRAM_GUEST_DIAGNOSTICS_BOT_USERNAME') ?? family?.botUsername;
+    if (!botUsername || !/^[a-z][a-z0-9_]{4,31}$/i.test(botUsername)) {
+      throw new RuntimeConfigurationError('TELEGRAM_GUEST_DIAGNOSTICS_BOT_USERNAME', botUsername ? 'invalid' : 'missing');
+    }
+    guestDiagnostics = { mode: guestMode, botUsername: botUsername.toLowerCase() };
   }
   const collection = process.env.STATE_COLLECTION ?? 'telegram_dot_bridge';
   if (!/^[a-zA-Z0-9_-]+$/.test(collection)) throw new RuntimeConfigurationError('STATE_COLLECTION', 'invalid');
@@ -117,6 +129,7 @@ export async function readConfig(): Promise<RuntimeConfig> {
   return {
     publicUrl, allowedUser, allowedChat, telegramSecret, callbackHosts,
     allowedSubject, identityApiKey, botToken, collection, project, region, family,
+    guestDiagnostics,
     identityProject: configured('IDENTITY_PLATFORM_PROJECT_ID') ?? project,
     queueId: configured('TASKS_QUEUE') ?? 'bridge-delivery',
     taskCaller: configured('TASK_CALLER_SERVICE_ACCOUNT') ?? `bridge-task-caller@${project}.iam.gserviceaccount.com`,
@@ -144,7 +157,7 @@ export class FirestoreStore implements Store {
       const { value, result } = fn(snapshot.exists ? snapshot.data() as T : undefined);
       if (value !== undefined) {
         const data = JSON.parse(JSON.stringify(value));
-        if (key.startsWith('oauth:')) data.deleteAfter = new Date(data.expiresAt);
+        if (key.startsWith('oauth:') || key.startsWith('telegram-probe:')) data.deleteAfter = new Date(data.expiresAt);
         if (key.startsWith('event:') && data.family) data.deleteAfter = new Date(Math.max(data.createdAt, Date.parse(data.timestamp)) + FAMILY_RETENTION);
         transaction.set(reference, data);
       }

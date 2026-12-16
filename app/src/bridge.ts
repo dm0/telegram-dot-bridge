@@ -4,6 +4,7 @@ import packageInfo from '../package.json' with { type: 'json' };
 import { Webhook } from 'standardwebhooks';
 import { callbackUrl, equal, hash } from './security.js';
 import { FAMILY_HISTORY_LIMIT, FAMILY_RETENTION, familyContext, familyHistoryStart, familyRouteKey, telegramId } from './family.js';
+import { observeGuestTest } from './guest-diagnostics.js';
 import { Fault, type Config, type Dependencies, type Message, type Principal, type Subscription } from './model.js';
 
 const EVENT = 'telegram.message.received';
@@ -342,6 +343,22 @@ export function createApp(config: Config, deps: Dependencies) {
     try {
       const update = object(req.body);
       if (!Number.isSafeInteger(update.update_id) || update.update_id < 0) { res.sendStatus(400); return; }
+      const probe = observeGuestTest(update, config, deps.now());
+      if (probe) {
+        const target = probe.reply;
+        if (target) {
+          const reserved = await deps.store.change<{ expiresAt: number }, boolean>(target.key, previous => ({
+            value: previous ? undefined : { expiresAt: target.expiresAt }, result: !previous,
+          }));
+          if (reserved) {
+            try {
+              if (target.kind === 'guest') await deps.answerGuestProbe?.(target.queryId);
+              else await deps.sendGroupProbe?.(target.chatId, target.messageId, target.threadId);
+            } catch { /* An ambiguous diagnostic send must not produce a second reply. */ }
+          }
+        }
+        res.status(200).json({ ok: true }); return;
+      }
       const input = update.message;
       // Telegram can reuse a regular chat number in the guest namespace.
       if (update.guest_message !== undefined || !input || input.guest_query_id !== undefined || input.guest_bot_caller_user || input.guest_bot_caller_chat ||

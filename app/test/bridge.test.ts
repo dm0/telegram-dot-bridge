@@ -46,6 +46,7 @@ async function fixture(appConfig: Config = config) {
   const signingKey = `whsec_${randomBytes(32).toString('base64')}`;
   const queue = new Set<string>();
   const replies: { chat: string; message: number; text: string; threadId?: number }[] = [];
+  const probeReplies: unknown[][] = [];
   const deliveries: { url: string; body: string; headers: Record<string, string> }[] = [];
   let autoReply = false;
   let failNext = false;
@@ -59,6 +60,8 @@ async function fixture(appConfig: Config = config) {
     async enqueue(eventId) { queue.add(eventId); },
     async isPrivateFamilyChat() { return true; },
     async sendTelegram(chat, message, text, threadId) { replies.push({ chat, message, text, ...(threadId === undefined ? {} : { threadId }) }); return 900; },
+    async answerGuestProbe(queryId) { probeReplies.push(['guest', queryId]); },
+    async sendGroupProbe(chatId, messageId, threadId) { probeReplies.push(['regular', chatId, messageId, threadId]); },
     async postCallback(url, body, headers) {
       // Act as the Dot receiver: reject tampered signatures before processing.
       new Webhook(signingKey).verify(body, headers);
@@ -94,7 +97,7 @@ async function fixture(appConfig: Config = config) {
   } });
   const telegram = (body: unknown = update(), secret = config.telegramSecret) => post('/telegram/webhook', body, { 'X-Telegram-Bot-Api-Secret-Token': secret });
   const deliver = (id = 'tg_42', token = 'task-token') => post('/tasks/deliver', { event_id: id }, { authorization: `Bearer ${token}` });
-  return { deps, store, signingKey, queue, replies, deliveries, post, rpc, subscribe, update, telegram, deliver,
+  return { deps, store, signingKey, queue, replies, probeReplies, deliveries, post, rpc, subscribe, update, telegram, deliver,
     async restart() { base = await listen(createApp(appConfig, deps)); },
     advance(ms: number) { now += ms; }, enableAutoReply() { autoReply = true; },
     failNextDelivery() { failNext = true; },
@@ -149,6 +152,95 @@ const subscribeFamily = (f: Awaited<ReturnType<typeof fixture>>, thread: number 
   name: 'telegram.message.received', arguments: { chat_id: family.chatId, route_key: routeFor(thread) },
   delivery: { mode: 'webhook', url: `https://callback.example/family/${thread}`, secret: f.signingKey },
 }, { authorization });
+
+test('guest observation is disabled by default and guest updates remain inert', async t => {
+  const f = await fixture({ ...familyConfig, allowedUser: '456' });
+  assert.ok((await subscribeFamily(f)).result.id);
+  const logger = t.mock.method(console, 'info', (_line: string) => undefined);
+  const testMessage = familyUpdate(f, 80).message;
+  assert.equal((await f.telegram({ update_id: 80, guest_message: { ...testMessage, guest_query_id: 'private-query' } })).status, 200);
+  assert.equal(logger.mock.callCount(), 0);
+  assert.equal(await f.store.get('event:tg_80'), undefined);
+  assert.equal(f.deliveries.length, 0);
+  assert.equal(f.replies.length, 0);
+  assert.equal(f.queue.size, 0);
+});
+
+test('the temporary webhook probe logs only owner metadata and correlates the observed chat/topic pair', async t => {
+  const f = await fixture({ ...familyConfig, allowedUser: '456', guestDiagnostics: { mode: 'compare', botUsername: family.botUsername } });
+  assert.ok((await subscribeFamily(f)).result.id);
+  const logger = t.mock.method(console, 'info', (_line: string) => undefined);
+  const base = familyUpdate(f, 81).message;
+  const message = { ...base, text: '@family_test_bot тест', from: { ...base.from, username: 'private-user' } };
+  const guest = { ...message, guest_query_id: 'private-guest-query' };
+  const probes = [
+    { update_id: 81, guest_message: guest },
+    { update_id: 82, message },
+    { update_id: 83, guest_message: { ...guest, from: undefined } },
+    { update_id: 84, guest_message: { ...guest, from: { id: 456, is_bot: true } } },
+    { update_id: 85, guest_message: { ...guest, sender_chat: message.chat } },
+    { update_id: 86, guest_message: { ...guest, from: { id: 457, is_bot: false } } },
+    { update_id: 87, message: { ...message, from: { id: 457, is_bot: false } } },
+    { update_id: 88, guest_message: { ...guest, message_thread_id: 'invalid-private-thread', guest_query_id: undefined } },
+    { update_id: 89, guest_message: { ...guest, from: { id: 456 } } },
+  ];
+  assert.equal((await f.telegram(probes[0], 'bad-secret')).status, 403);
+  for (const update of probes) {
+    assert.equal((await f.telegram(update)).status, 200);
+    assert.equal(await f.store.get(`event:tg_${update.update_id}`), undefined);
+  }
+  const logs = logger.mock.calls.map(call => JSON.parse(call.arguments[0]));
+  const shared = {
+    code: 'BRIDGE_TELEGRAM_GUEST_DIAGNOSTICS', chatType: 'supergroup', isForum: true, isTopicMessage: true,
+    chatIdPresent: true, chatIdUsable: true, threadIdPresent: true, threadIdUsable: true,
+  };
+  assert.match(logs[0].fingerprint, /^[0-9a-f]{24}$/);
+  assert.deepEqual(logs, [
+    { ...shared, updateType: 'guest_message', guestQueryIdPresent: true, guestQueryIdUsable: true, fingerprint: logs[0].fingerprint },
+    { ...shared, updateType: 'message', guestQueryIdPresent: false, guestQueryIdUsable: false, fingerprint: logs[0].fingerprint },
+    { ...shared, updateType: 'guest_message', threadIdUsable: false, guestQueryIdPresent: false, guestQueryIdUsable: false },
+  ]);
+  assert.deepEqual(f.probeReplies, [['guest', 'private-guest-query'], ['regular', family.chatId, 81, 71]]);
+  await Promise.all([f.telegram(probes[0]), f.telegram(probes[1]), f.telegram({ ...probes[0], update_id: 92 })]);
+  assert.equal(f.probeReplies.length, 2);
+  const markers = [...f.store.values].filter(([key]) => key.startsWith('telegram-probe:'));
+  assert.equal(markers.length, 2);
+  for (const [key, value] of markers) {
+    assert.match(key, /^telegram-probe:[0-9a-f]{64}$/);
+    assert.deepEqual(Object.keys(value as object), ['expiresAt']);
+  }
+  assert.equal(f.deliveries.length, 0);
+  assert.equal(f.replies.length, 0);
+  assert.equal(f.queue.size, 0);
+});
+
+test('guest-only diagnostics do not intercept regular Telegram messages', async t => {
+  const f = await fixture({ ...familyConfig, allowedUser: '456', guestDiagnostics: { mode: 'guest', botUsername: family.botUsername } });
+  assert.ok((await subscribeFamily(f)).result.id);
+  const logger = t.mock.method(console, 'info', (_line: string) => undefined);
+  const regular = familyUpdate(f, 90);
+  regular.message.text = '@family_test_bot тест';
+  assert.equal((await f.telegram(regular)).status, 200);
+  assert.equal(logger.mock.callCount(), 0);
+  assert.equal(f.deliveries.length, 1);
+});
+
+test('guest probes require an exact mention and a guest query, and do not retry an ambiguous answer', async t => {
+  const f = await fixture({ ...familyConfig, allowedUser: '456', guestDiagnostics: { mode: 'guest', botUsername: family.botUsername } });
+  t.mock.method(console, 'info', (_line: string) => undefined);
+  let attempts = 0;
+  f.deps.answerGuestProbe = async () => { attempts++; throw new Error('Ambiguous diagnostic answer'); };
+  const message = { ...familyUpdate(f, 95).message, guest_query_id: 'same-guest-query' };
+  await f.telegram({ update_id: 95, guest_message: message });
+  await f.telegram({ update_id: 96, guest_message: { ...message, text: '@other_bot тест' } });
+  await f.telegram({ update_id: 97, guest_message: { ...message, text: '@family_test_bot тест', guest_query_id: '' } });
+  assert.equal(attempts, 0);
+  const matched = { ...message, text: '@family_test_bot тест' };
+  await Promise.all([f.telegram({ update_id: 98, guest_message: matched }), f.telegram({ update_id: 99, guest_message: matched })]);
+  assert.equal(attempts, 1);
+  assert.equal(f.deliveries.length, 0);
+  assert.equal(f.replies.length, 0);
+});
 
 test('family mentions and commands use their own subscription, topic context and reply destination', async () => {
   const f = await fixture(familyConfig);

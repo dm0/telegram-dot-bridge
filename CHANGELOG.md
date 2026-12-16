@@ -11,6 +11,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - Support one opt-in private family group alongside the owner's private chat, with independent subscriptions for selected topics and topic-scoped context. Regular group replies use the original message and topic.
 - Discard guest updates until their chat identity can be verified independently of the regular chat ID.
+- Add an opt-in, owner-only webhook probe that compares update metadata and sends a fixed, deduplicated confirmation without forwarding or storing the probe messages.
 
 ## [0.2.0] - 2026-12-16
 

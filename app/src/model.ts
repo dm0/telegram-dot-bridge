@@ -42,6 +42,8 @@ export interface Dependencies {
   postCallback(url: string, body: string, headers: Record<string, string>, signal?: AbortSignal): Promise<CallbackResponse>;
   enqueue(eventId: string): Promise<void>;
   sendTelegram(chatId: string, messageId: number, text: string, threadId?: number): Promise<number>;
+  answerGuestProbe?(queryId: string): Promise<void>;
+  sendGroupProbe?(chatId: string, messageId: number, threadId?: number): Promise<void>;
   isPrivateFamilyChat?(): Promise<boolean>;
   now(): number;
 }
@@ -51,6 +53,7 @@ export interface Config {
   oauthClients: OAuthClient[];
   callbackHosts: string[]; origins: string[];
   family?: FamilyGroup;
+  guestDiagnostics?: { mode: 'guest' | 'compare'; botUsername: string };
 }
 export interface OAuthClient { id: string; name: string; redirectUris: string[] }
 export class Fault extends Error {
