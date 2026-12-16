@@ -12,6 +12,18 @@ import { Fault, type Config, type Dependencies, type FamilyGroup, type Message, 
 
 const EVENT = 'telegram.message.received';
 const DAY = 86_400_000;
+const CALLBACK_VERIFICATION_TTL = 300_000;
+const BACKGROUND_PERMISSION_TTL = 30 * DAY;
+
+function hasBackgroundPermission(subscription: Subscription | undefined, now: number): subscription is Subscription {
+  if (subscription?.active !== true) return false;
+  // Historical rows record the successful callback challenge plus its fixed cache window.
+  if (subscription.confirmedAt === undefined && !Number.isSafeInteger(subscription.verifiedUntil)) return false;
+  const confirmedAt = subscription.confirmedAt === undefined
+    ? subscription.verifiedUntil - CALLBACK_VERIFICATION_TTL : subscription.confirmedAt;
+  return Number.isSafeInteger(confirmedAt) && confirmedAt > 0 &&
+    confirmedAt <= now && now - confirmedAt < BACKGROUND_PERMISSION_TTL;
+}
 const DIRECT_CALLBACK_TIMEOUT = 2_000;
 const DELIVERY_LEASE = 30_000;
 const MAX_DELIVERY_ATTEMPTS = 8;
@@ -107,7 +119,6 @@ function logMcpResult(method: string | undefined, fault?: Fault) {
 
 export function createApp(config: Config, deps: Dependencies) {
   const unthreadedRoute = `private:${config.adminUserId}:chat`;
-  const confirmsBackground = deps.confirmBackgroundSubscription;
   const sendSubscribedTelegram = deps.sendSubscribedTelegram;
   const routeOwner = { owner: config.allowedSubject, userId: config.adminUserId, botId: config.telegramBotId };
   const subscriptionActive = (subscription: Subscription | undefined): subscription is Subscription =>
@@ -267,7 +278,7 @@ export function createApp(config: Config, deps: Dependencies) {
     const existing = await deps.store.get<Subscription>(key);
     const candidate: Subscription = {
       id, epoch: randomUUID(), owner: principal.sub, chatId: args.chat_id, url: delivery.url, secret: delivery.secret,
-      expiresAt, verifiedUntil: now + 300_000, active: true,
+      expiresAt, verifiedUntil: now + CALLBACK_VERIFICATION_TTL, active: true, confirmedAt: now,
       ...(route ? { routeKey: route } : {}),
       ...(principal.grantId ? { grantId: principal.grantId } : {}),
     };
@@ -322,22 +333,18 @@ export function createApp(config: Config, deps: Dependencies) {
       : subscriptionRoute({ chat_id: chatId, route_key: requested })?.key;
     const key = subscriptionKey(route);
 
+    const permissionUnavailable = () =>
+      new Fault(-32602, 'Background sending permission unavailable', 'subscription_permission_unavailable');
     async function loadSubscription() {
       const subscription = await deps.store.get<Subscription>(key);
-      if (!subscriptionActive(subscription) || subscription.owner !== principal.sub ||
+      if (!hasBackgroundPermission(subscription, deps.now()) || subscription.owner !== principal.sub ||
           !principal.grantId || subscription.grantId !== principal.grantId ||
-          principal.expiresAt <= deps.now() || (subscription.routeKey ?? unthreadedRoute) !== requested ||
-          !await deps.checkSubscription(subscription)) throw new Fault(-32602, 'Active subscription unavailable');
+          principal.expiresAt <= deps.now() || (subscription.routeKey ?? unthreadedRoute) !== requested) throw permissionUnavailable();
       return subscription;
     }
 
-    async function requireCurrentStatus(subscription: Subscription) {
-      if (await confirmsBackground?.(subscription).catch(() => false) !== true) {
-        throw new Fault(-32602, 'Active subscription status could not be confirmed', 'subscription_status_unconfirmed');
-      }
-    }
-
     const subscription = await loadSubscription();
+    if (!await deps.checkSubscription(subscription)) throw permissionUnavailable();
     const destination = subscriptionRoute({ chat_id: subscription.chatId, route_key: subscription.routeKey });
     const thread = destination?.threadId ?? undefined;
     if (subscription.chatId === config.adminUserId) {
@@ -347,7 +354,6 @@ export function createApp(config: Config, deps: Dependencies) {
       if (!group || !await groupStillPrivate(subscription.chatId, thread) ||
           (await deps.verifyGroup?.(subscription.chatId))?.botId !== group.botId) throw new Fault(-32602, 'Telegram route unavailable');
     }
-    await requireCurrentStatus(subscription);
 
     const text: string = args.text;
     const id: string = args.delivery_id;
@@ -355,15 +361,13 @@ export function createApp(config: Config, deps: Dependencies) {
     let delivery = reservation.delivery;
     if (reservation.claimed) {
       try {
-        const current = await loadSubscription();
-        if (current.id !== subscription.id || current.epoch !== subscription.epoch) {
-          throw new Fault(-32602, 'Active subscription unavailable');
+        if (subscription.chatId !== config.adminUserId && !await familyGroup(subscription.chatId)) {
+          throw new Fault(-32602, 'Telegram route unavailable');
         }
-        await requireCurrentStatus(current);
+        if (!await deps.checkSubscription(subscription)) throw permissionUnavailable();
         const latest = await loadSubscription();
-        if (latest.id !== current.id || latest.epoch !== current.epoch || latest.chatId !== subscription.chatId ||
-            (latest.chatId !== config.adminUserId && !await familyGroup(latest.chatId))) {
-          throw new Fault(-32602, 'Active subscription unavailable');
+        if (latest.id !== subscription.id || latest.epoch !== subscription.epoch || latest.chatId !== subscription.chatId) {
+          throw permissionUnavailable();
         }
         deliveryTime(id, deps.now());
         const messageId = await sendSubscribedTelegram(latest.chatId, text, thread);
@@ -453,15 +457,16 @@ export function createApp(config: Config, deps: Dependencies) {
         const existing = await deps.store.get<Subscription>(key);
         if (!existing || existing.id !== id || existing.owner !== principal.sub) return {};
         await deps.store.change<Subscription, void>(key, current => {
-          const value = current ?? existing;
-          return { value: value.id === id && value.owner === principal.sub ? { ...value, active: false, secret: '', previousSecret: '', rotateUntil: 0 } : value, result: undefined };
+          if (!current || current.id !== id || current.owner !== principal.sub || current.epoch !== existing.epoch ||
+              (current.grantId && current.grantId !== principal.grantId)) return { value: undefined, result: undefined };
+          return { value: { ...current, active: false, secret: '', previousSecret: '', rotateUntil: 0 }, result: undefined };
         });
         return {};
       }
       case 'tools/list': return { tools: [
         ...(sendSubscribedTelegram ? [{
           name: 'send_subscribed_message',
-          description: 'Send one message without an event_id to an exact actively subscribed route, only at the owner’s explicit request. If the server cannot confirm the subscription status, no message is sent. Reuse the same delivery_id and text on retry; never retry unknown with a new key.',
+          description: 'Send one message without an event_id to an exact route with confirmed subscription permission from the last 30 days, only at the owner’s explicit request. Explicit unsubscribe revokes permission. Reuse the same delivery_id and text on retry; never retry unknown with a new key.',
           inputSchema: { type: 'object', properties: {
             route_key: { type: 'string', maxLength: 64, description: 'Exact subscription route. For ordinary private chat use private:<chat_id>:chat.' },
             delivery_id: { type: 'string', pattern: DELIVERY_ID_PATTERN, description: 'UTC timestamp of scheduled run followed by / and a stable report ID. Example 2026-12-16T18:00:00Z/daily-report.' },

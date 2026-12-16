@@ -2,7 +2,7 @@ export interface Principal { sub: string; expiresAt: number; grantId?: string }
 export interface Subscription {
   id: string; epoch: string; owner: string; chatId: string; url: string; secret: string;
   previousSecret?: string; rotateUntil?: number; expiresAt: number;
-  verifiedUntil: number; active: boolean;
+  verifiedUntil: number; active: boolean; confirmedAt?: number;
   grantId?: string; routeKey?: string;
 }
 export interface Reply {
@@ -39,9 +39,6 @@ export interface Dependencies {
   store: Store;
   authenticate(token: string): Promise<Principal>;
   checkSubscription(subscription: Subscription): Promise<boolean>;
-  // The event consumer must distinguish running, paused and deleted tasks.
-  // Subscription expiry and webhook challenge success are not sufficient.
-  confirmBackgroundSubscription?(subscription: Subscription): Promise<boolean>;
   mountOAuth?(app: import('express').Express): void;
   authenticateTask(token: string): Promise<void>;
   postCallback(url: string, body: string, headers: Record<string, string>, signal?: AbortSignal): Promise<CallbackResponse>;

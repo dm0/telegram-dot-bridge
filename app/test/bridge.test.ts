@@ -1470,7 +1470,6 @@ async function backgroundFixture() {
     grantId: token === 'other-grant' ? 'other-grant' : 'owner-grant',
   });
   const sent: { chatId: string; text: string; threadId?: number }[] = [];
-  f.deps.confirmBackgroundSubscription = async () => true;
   f.deps.sendSubscribedTelegram = async (chatId, text, threadId) => {
     sent.push({ chatId, text, threadId });
     return 990 + sent.length;
@@ -1495,13 +1494,8 @@ test('background messages use the exact existing subscription route without an e
   const plainDm = 'private:123:chat';
   const privateTopic = 'private:123:71';
   const plainGroup = `regular:${f.plain.chatId}:group`;
-  const confirm = f.deps.confirmBackgroundSubscription;
-  delete f.deps.confirmBackgroundSubscription;
-  await f.restart();
   assert.ok((await f.subscribe()).result.id);
   const existing = await f.store.get<Subscription>('subscription');
-  f.deps.confirmBackgroundSubscription = confirm;
-  await f.restart();
   assert.ok((await f.call(plainDm, f.deliveryId())).result.structuredContent.message_id);
   assert.deepEqual(await f.store.get<Subscription>('subscription'), existing);
   f.deps.privateTopicsEnabled = async () => true;
@@ -1525,12 +1519,7 @@ test('background messages use the exact existing subscription route without an e
   assert.equal(f.deliveries.length, 0);
 });
 
-test('background sending fails closed without proof or after pause, expiry, deletion, unsubscribe or loss of group membership', async () => {
-  const disabled = await fixture();
-  const result = await disabled.rpc('tools/call', { name: 'send_subscribed_message', arguments: {} });
-  assert.equal(result.error.code, -32601);
-  assert.equal((await disabled.rpc('tools/list')).result.tools.some((tool: { name: string }) => tool.name === 'send_subscribed_message'), false);
-
+test('background sending checks ownership, route membership, explicit unsubscribe and concurrent revocation', async () => {
   const f = await backgroundFixture();
   const route = routeFor(71);
   const key = `subscription:${route}`;
@@ -1541,18 +1530,8 @@ test('background sending fails closed without proof or after pause, expiry, dele
   f.deps.verifyGroup = async () => undefined;
   assert.equal((await attempt()).error.code, -32602);
   f.deps.verifyGroup = wire;
-  f.deps.confirmBackgroundSubscription = async () => false;
-  await f.restart();
-  assert.equal((await attempt()).error.code, -32602); // The local row is still active while paused remotely.
-  f.deps.confirmBackgroundSubscription = async () => { throw new Error('no live status'); };
-  await f.restart();
-  assert.equal((await attempt()).error.code, -32602);
-  f.deps.confirmBackgroundSubscription = async () => true;
-  await f.restart();
-
   for (const subscription of [
-    { ...active, owner: 'other' }, { ...active, expiresAt: f.deps.now() },
-    { ...active, chatId: f.plain.chatId }, { ...active, routeKey: routeFor(72) },
+    { ...active, owner: 'other' }, { ...active, chatId: f.plain.chatId }, { ...active, routeKey: routeFor(72) },
   ]) {
     await f.store.change<Subscription, void>(key, () => ({ value: subscription, result: undefined }));
     assert.equal((await attempt()).error.code, -32602);
@@ -1564,16 +1543,47 @@ test('background sending fails closed without proof or after pause, expiry, dele
     name: 'telegram.message.received', arguments: { chat_id: family.chatId, route_key: route },
     delivery: { mode: 'webhook', url: 'https://callback.example/family/71' },
   });
-  let checks = 0;
-  f.deps.confirmBackgroundSubscription = async () => {
-    if (++checks === 2) assert.ok((await unsubscribe()).result);
-    return true;
+  const change = f.store.change.bind(f.store);
+  f.store.change = async (...args) => {
+    const result = await change(...args);
+    if (args[0].startsWith('background-delivery:')) {
+      f.store.change = change;
+      assert.ok((await unsubscribe()).result);
+    }
+    return result;
   };
-  await f.restart();
-  assert.equal((await attempt()).error.code, -32602);
+  assert.equal((await attempt()).error.data.reason, 'subscription_permission_unavailable');
   assert.equal((await f.store.get<Subscription>(key))!.active, false);
   assert.equal((await attempt()).error.code, -32602);
   assert.equal(f.sent.length, 0);
+});
+
+test('unsubscribe is scoped to the same grant and subscription and a new confirmed subscription restores sending', async () => {
+  const f = await backgroundFixture();
+  const route = routeFor(71);
+  const neighbor = routeFor(72);
+  const unsubscribe = (url: string, token = 'owner-token') => f.rpc('events/unsubscribe', {
+    name: 'telegram.message.received', arguments: { chat_id: family.chatId, route_key: route },
+    delivery: { mode: 'webhook', url },
+  }, { authorization: `Bearer ${token}` });
+  const oldUrl = 'https://callback.example/family/71';
+  const newUrl = 'https://callback.example/replacement';
+  assert.ok((await subscribeFamily(f)).result.id);
+  assert.ok((await subscribeFamily(f, 72)).result.id);
+  assert.ok((await unsubscribe(oldUrl, 'other-grant')).result);
+  assert.equal((await f.call(route, f.deliveryId('first'))).result.structuredContent.state, 'sent');
+  assert.ok((await unsubscribe(oldUrl)).result);
+  assert.equal((await f.call(route, f.deliveryId('first'))).error.data.reason, 'subscription_permission_unavailable');
+  assert.equal((await f.call(neighbor, f.deliveryId('neighbor'))).result.structuredContent.state, 'sent');
+  const old = (await f.store.get<Subscription>(`subscription:${route}`))!;
+  f.advance(1000);
+  assert.ok((await f.subscribeRoute(family.chatId, route, newUrl)).result.id);
+  const replacement = await f.store.get<Subscription>(`subscription:${route}`);
+  assert.notEqual(replacement?.id, old.id);
+  assert.ok(replacement!.confirmedAt! > old.confirmedAt!);
+  assert.ok((await unsubscribe(oldUrl)).result);
+  assert.deepEqual(await f.store.get<Subscription>(`subscription:${route}`), replacement);
+  assert.equal((await f.call(route, f.deliveryId('after-renewal'))).result.structuredContent.state, 'sent');
 });
 
 test('background delivery is atomic, bounded and cannot resume after its timestamp expires', { timeout: 10_000 }, async () => {
@@ -1624,18 +1634,36 @@ test('background delivery is atomic, bounded and cannot resume after its timesta
   assert.equal(f.sent.length, 7);
 });
 
-test('subscription send is discoverable and rejects an active route with no live status provider', async () => {
+test('legacy verification safely inherits a thirty-day background window without changing inbound expiry', async () => {
   const f = await backgroundFixture();
-  delete f.deps.confirmBackgroundSubscription;
-  await f.restart();
+  const route = 'private:123:chat';
+  const day = 86_400_000;
   assert.ok((await f.subscribe()).result.id);
-  const tools = (await f.rpc('tools/list')).result.tools;
-  assert.ok(tools.some((tool: { name: string }) => tool.name === 'send_subscribed_message'));
-  const outcome = await f.call('private:123:chat', f.deliveryId());
-  assert.equal(outcome.error.code, -32602);
-  assert.deepEqual(outcome.error.data, { reason: 'subscription_status_unconfirmed' });
-  assert.equal([...f.store.values.keys()].some(key => key.startsWith('background-delivery:')), false);
-  assert.equal(f.sent.length, 0);
+  const { confirmedAt: _confirmed, ...previous } = (await f.store.get<Subscription>('subscription'))!;
+  const legacy = { ...previous, verifiedUntil: f.deps.now() - 30 * day + 300_000 + 1000, expiresAt: f.deps.now() - day };
+  const save = (value: Subscription) => f.store.change<Subscription, void>('subscription', () => ({ value, result: undefined }));
+  await save(legacy);
+  assert.ok((await f.rpc('tools/list')).result.tools.some((tool: { name: string }) => tool.name === 'send_subscribed_message'));
+  await f.telegram();
+  assert.equal(f.deliveries.length, 0);
+  const id = f.deliveryId();
+  assert.equal((await f.call(route, id)).result.structuredContent.state, 'sent');
+  assert.equal((await f.call(route, id)).result.structuredContent.state, 'sent');
+  assert.equal(f.sent.length, 1);
+  assert.deepEqual(await f.store.get<Subscription>('subscription'), legacy);
+  f.advance(1000);
+  assert.equal((await f.call(route, id)).error.data.reason, 'subscription_permission_unavailable');
+  for (const invalid of [
+    { ...legacy, verifiedUntil: 0 }, { ...legacy, verifiedUntil: f.deps.now() + 300_001 },
+    { ...legacy, active: false, verifiedUntil: f.deps.now() + 300_000 },
+  ]) {
+    await save(invalid);
+    assert.equal((await f.call(route, f.deliveryId('new'))).error.data.reason, 'subscription_permission_unavailable');
+  }
+  await save(legacy);
+  assert.ok((await f.subscribe()).result.id);
+  assert.equal((await f.store.get<Subscription>('subscription'))!.confirmedAt, f.deps.now());
+  assert.equal((await f.call(route, f.deliveryId('renewed'))).result.structuredContent.state, 'sent');
 });
 
 test('a lone group bot mention resolves the earlier cedar reply separately from pine history', async () => {
