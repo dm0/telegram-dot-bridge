@@ -44,9 +44,8 @@ substitutions:
   _ARTIFACT_REPOSITORY: telegram-dot-bridge
   _MAX_INSTANCES: '2'
   _VERIFY_IMAGE: node:24-bookworm-slim
-  # Empty for initial deployment or fully manual runtime configuration.
-  # Set a committed JSON path to update non-secret settings on later releases.
-  _RUNTIME_ENV_FILE: ''
+  # Merge the committed runtime settings. An empty override skips the merge.
+  _RUNTIME_ENV_FILE: deploy/runtime.env.json
 
 options:
   logging: CLOUD_LOGGING_ONLY

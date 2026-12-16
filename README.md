@@ -211,7 +211,7 @@ projects/PROJECT_ID/locations/REGION/connections/CONNECTION/repositories/REPOSIT
 | `_STAGE_BUCKET` | Имя созданного bucket, без `gs://` |
 | `_ARTIFACT_REPOSITORY` | ID созданного Docker repository |
 | `_MAX_INSTANCES` | `2` по умолчанию |
-| `_RUNTIME_ENV_FILE` | Пусто для первого деплоя; либо путь к заполненному JSON, например `deploy/runtime.env.json` |
+| `_RUNTIME_ENV_FILE` | `deploy/runtime.env.json` по умолчанию. Пустое значение отключает обновление переменных из Git. |
 
 `PROJECT_ID`, `TAG_NAME` и `COMMIT_SHA` передаёт Cloud Build. Деплой явно использует
 проект самой сборки. Обязательные пустые значения останавливают релиз. Секреты
@@ -381,19 +381,17 @@ Secret Manager API и роль `secretmanager.secretAccessor` для них не
 сохраните runtime variables в функции и переходите к OAuth/webhook-проверкам.
 При отсутствии обязательного значения приложение не обрабатывает сообщения.
 
-Для первого деплоя оставьте `_RUNTIME_ENV_FILE` пустым: сборка сохраняет существующие
-runtime variables, а у новой функции позволяет получить URL до настройки OAuth.
-Это значение по умолчанию в `cloudbuild.yaml`. Если раньше задали путь вручную в
-substitutions триггера, очистите его перед первым запуском. Рабочие маршруты будут
-возвращать 503, пока обязательные переменные не настроены; `/health` работает.
+Cloud Build по умолчанию читает из тега `deploy/runtime.env.json`. Сейчас в нём
+задан только `PUBLIC_URL`. Если в триггере `deploy-on-tag` уже есть подстановка
+`_RUNTIME_ENV_FILE`, удалите её, чтобы использовать значение из `cloudbuild.yaml`,
+или задайте `deploy/runtime.env.json` явно.
 
-Далее можно задать все runtime variables вручную в функции, оставив
-`_RUNTIME_ENV_FILE` пустым, либо управлять несекретными настройками из Git:
-скопируйте `deploy/runtime.env.example.json` в `deploy/runtime.env.json`, заполните
-все поля, **закоммитьте** файл и задайте этот путь в `_RUNTIME_ENV_FILE` триггера.
-Cloud Build читает его из тега. В JSON допускаются только несекретные настройки;
-значения токенов запрещены проверкой CI. Если выбран явный путь, отсутствующий
-или некорректный файл останавливает сборку.
+В JSON перечисляйте только несекретные переменные, которыми должен управлять
+Cloud Build. Остальные задайте вручную на функции. Полный пример есть в
+`deploy/runtime.env.example.json`. Если выбран явный путь, отсутствующий или
+некорректный файл останавливает сборку. Чтобы выполнить деплой целиком с ручными
+переменными, задайте пустое значение `_RUNTIME_ENV_FILE`.
+
 `PUBLIC_URL` должен быть корневым HTTPS origin без пути: он используется как OAuth
 issuer. URL `cloudfunctions.net/FUNCTION_NAME` для OAuth discovery не подходит.
 Используйте Cloud Run URL функции или собственный HTTPS-домен. Для короткого имени

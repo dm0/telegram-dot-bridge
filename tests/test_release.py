@@ -188,7 +188,7 @@ class ReleasePipelineTest(unittest.TestCase):
         self.assertEqual(result.returncode, 8)
         self.assertFalse(self.record.exists())
 
-    def test_rejects_inline_credentials_and_incomplete_runtime_config(self):
+    def test_rejects_inline_credentials_and_wrong_project(self):
         for credential in ['TELEGRAM_BOT_TOKEN', 'TELEGRAM_WEBHOOK_SECRET', 'IDENTITY_PLATFORM_API_KEY']:
             self.runtime_file.write_text(json.dumps({**self.runtime_settings, credential: 'must-never-be-committed'}))
             self.assert_blocked('validate-release')
@@ -246,14 +246,23 @@ class ReleasePipelineTest(unittest.TestCase):
         self.assertFalse((self.workspace / 'injected').exists())
 
     def test_bootstrap_deploy_needs_no_runtime_file_or_credentials(self):
-        self.values['_RUNTIME_ENV_FILE'] = self.config['substitutions']['_RUNTIME_ENV_FILE']
-        self.assertEqual(self.values['_RUNTIME_ENV_FILE'], '')
+        self.values['_RUNTIME_ENV_FILE'] = ''
         self.runtime_file.unlink()
         step, result = self.run_pipeline()
         self.assertEqual(step, 'complete', result.stderr)
         args = json.loads(self.record.read_text().splitlines()[0])
         self.assertFalse(any(arg.startswith(('--flags-file', '--env-vars', '--set-env', '--clear-env', '--update-env', '--remove-env')) or 'secrets' in arg for arg in args))
         self.assertFalse(self.flags_record.exists())
+
+    def test_default_runtime_file_only_updates_public_url(self):
+        path = self.config['substitutions']['_RUNTIME_ENV_FILE']
+        self.values['_RUNTIME_ENV_FILE'] = path
+        shutil.copyfile(ROOT / path, self.workspace / path)
+        step, result = self.run_pipeline()
+        self.assertEqual(step, 'complete', result.stderr)
+        self.assertEqual(json.loads(self.flags_record.read_text()), {
+            '--update-env-vars': {'PUBLIC_URL': 'https://dm0-telegram-aidot-bridge.cloud.run'},
+        })
 
     def test_explicit_missing_runtime_file_fails_instead_of_silent_bootstrap(self):
         self.runtime_file.unlink()

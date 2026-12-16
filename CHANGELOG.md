@@ -7,6 +7,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Changed
+
+- Set the custom public URL from the committed runtime configuration and allow
+  Cloud Build to merge only the settings present in that file.
+
 ### Fixed
 
 - Serve the liveness check at `/health` to avoid reserved Cloud Run paths.
