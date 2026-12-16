@@ -67,7 +67,7 @@ gcloud billing projects describe "$BRIDGE_PROJECT"
 gcloud services enable \
   cloudfunctions.googleapis.com run.googleapis.com cloudbuild.googleapis.com \
   artifactregistry.googleapis.com storage.googleapis.com logging.googleapis.com \
-  iam.googleapis.com secretmanager.googleapis.com \
+  iam.googleapis.com \
   --project="$BRIDGE_PROJECT"
 ```
 
@@ -199,9 +199,6 @@ projects/PROJECT_ID/locations/REGION/connections/CONNECTION/repositories/REPOSIT
 | `_ARTIFACT_REPOSITORY` | ID созданного Docker repository |
 | `_MAX_INSTANCES` | `2` по умолчанию |
 | `_RUNTIME_ENV_FILE` | `deploy/runtime.env.json` — заполненный и закоммиченный конфиг |
-| `_BOT_TOKEN_SECRET_VERSION` | Например, `telegram-bot-token:1`; только числовая версия |
-| `_WEBHOOK_SECRET_VERSION` | Например, `telegram-webhook-secret:1`; только числовая версия |
-| `_IDENTITY_API_KEY_SECRET_VERSION` | Например, `identity-platform-api-key:1`; только числовая версия |
 
 `PROJECT_ID`, `TAG_NAME` и `COMMIT_SHA` передаёт Cloud Build. Деплой явно использует
 проект самой сборки. Обязательные пустые значения останавливают релиз. Секреты
@@ -270,8 +267,8 @@ OAuth authorization server для MCP: Identity Platform ID token не подх�
    `PUBLIC_URL/oauth/google/callback`. Укажите этот Google client в настройках
    Google provider Identity Platform. Его client secret остаётся в GCP provider
    settings и не нужен в коде моста.
-4. Возьмите project API key для Identity Toolkit и сохраните его в Secret Manager
-   как `identity-platform-api-key`. Если API restrictions включены, разрешите
+4. Возьмите project API key для Identity Toolkit и вручную задайте в runtime
+   variable `IDENTITY_PLATFORM_API_KEY` функции. Если API restrictions включены, разрешите
    `identitytoolkit.googleapis.com`. Для этого серверного CODE_FLOW нельзя
    ограничивать ключ только браузерными HTTP referrers.
 5. Зарегистрируйте свой Google account в выбранном Identity Platform project
@@ -347,20 +344,29 @@ hostname в runtime config, выпустите новую версию и пов
 Даже разрешённый hostname проверяется через DNS при каждом соединении: private,
 loopback, link-local и другие non-public IP запрещены; редиректы не выполняются.
 
-## Секреты и runtime config
+## Переменные окружения функции
 
-```bash
-for bridge_secret in telegram-bot-token telegram-webhook-secret identity-platform-api-key; do
-  gcloud secrets create "$bridge_secret" --project="$BRIDGE_PROJECT" --replication-policy=automatic
-  gcloud secrets add-iam-policy-binding "$bridge_secret" --project="$BRIDGE_PROJECT" \
-    --member="serviceAccount:$BRIDGE_RUNTIME_SA" --role=roles/secretmanager.secretAccessor
-done
-```
+Три значения задаются вручную как обычные **runtime environment variables** в
+Google Cloud Console: откройте созданную функцию / её Cloud Run service, выберите
+**Edit & deploy new revision → Variables & secrets → Variables** и сохраните:
 
-Добавьте значения через Secret Manager UI. Для webhook secret используйте случайную
-строку длиной 32–256 из `A-Z a-z 0-9 _ -`. Сохраните номера версий и задайте их в
-substitutions триггера. Build-аккаунтам содержимое секретов не требуется.
-Не передавайте секреты аргументами shell, не включайте tracing или HTTP debug logging.
+| Runtime variable | Значение |
+| --- | --- |
+| `TELEGRAM_BOT_TOKEN` | Полный токен бота от BotFather |
+| `TELEGRAM_WEBHOOK_SECRET` | Случайная строка длиной 32–256 из `A-Z a-z 0-9 _ -` |
+| `IDENTITY_PLATFORM_API_KEY` | Project API key для Identity Toolkit |
+
+Это переменные самой функции, не Build environment variables и не substitutions
+Cloud Build. Названия также перечислены в `app/.env.example`: это справочник,
+сервер не загружает `.env` файлы. Значения читает напрямую из `process.env`.
+Secret Manager API и роль `secretmanager.secretAccessor` для них не требуются.
+Не добавляйте значения в Git, команды shell или логи; HTTP debug logging/tracing
+для запросов с credentials должен быть выключен.
+
+Первый закрытый релиз можно развернуть до ввода этих трёх значений: `/healthz`
+работает, а рабочие маршруты возвращают 503 до полной настройки. Затем вручную
+сохраните runtime variables в функции и переходите к OAuth/webhook-проверкам.
+При отсутствии обязательного значения приложение не обрабатывает сообщения.
 
 Скопируйте `deploy/runtime.env.example.json` в `deploy/runtime.env.json`, заполните
 все поля и **закоммитьте** файл: Cloud Build читает его из тега. Он содержит только
@@ -382,14 +388,28 @@ gcloud projects describe "$BRIDGE_PROJECT" --format='value(projectNumber)'
 [Формат Cloud Run URL](https://docs.cloud.google.com/run/docs/triggering/https-request).
 Не заменяйте отсутствующие значения примерами: сборка отклоняет placeholders.
 
-Привязки трёх Secret Manager versions задаёт `ci/release.sh`. Прочие env variables
-при деплое заменяются содержимым JSON. Ротация Telegram секретов требует изменения
-версий в триггере и отдельного релиза. При ротации webhook secret согласованно
-обновите Telegram `setWebhook`.
+`ci/release.sh` обновляет только ключи из этого JSON через `--update-env-vars` в
+структурированном flags file. Это сохраняет заданные вручную credentials и другие
+runtime variables. JSON-значения с запятыми и кавычками передаются без shell eval.
+Удаление ключа из JSON не удаляет прежнее значение из функции: для удаления
+переменной измените runtime configuration вручную.
+[Семантика env flags](https://docs.cloud.google.com/sdk/gcloud/reference/functions/deploy),
+[структурированный flags file](https://docs.cloud.google.com/sdk/gcloud/reference/topic/flags-file).
+
+Для ротации токена/API key измените соответствующее значение в runtime variables
+и сохраните новую ревизию функции. Изменять Cloud Build substitutions не требуется.
+При ротации `TELEGRAM_WEBHOOK_SECRET` согласованно обновите Telegram `setWebhook`.
+
+Если настраивали предыдущую версию инструкции, удалите из триггера
+`_BOT_TOKEN_SECRET_VERSION`, `_WEBHOOK_SECRET_VERSION`,
+`_IDENTITY_API_KEY_SECRET_VERSION`. Если уже подключили Secret Manager references
+к этим переменным, сначала удалите их в **Variables & secrets → Secrets**, затем
+добавьте обычные переменные с теми же именами в **Variables**. Pipeline больше
+не задаёт и не удаляет Secret Manager bindings. Уже созданные версии секретов
+остаются в Secret Manager; смена конфигурации сама по себе не освобождает их квоту.
 
 Прежние `OAUTH_ISSUER`, `OAUTH_JWKS_URI`, `ALLOWED_OAUTH_SUB` удалены из конфига;
-их заменяют Identity Platform project/UID и Secret Manager reference для API key.
-До этой смены рабочие релизы и реальные подписки не создавались.
+их заменяют Identity Platform project/UID и runtime variable для API key.
 
 ### Сроки и отзыв OAuth-доступа
 
@@ -514,7 +534,8 @@ correlation IDs; не писать токены, signing secrets, callback URL �
 
 Не запускайте два релиза одновременно: более старая сборка может закончиться
 позже новой. Для отката сделайте новый version tag на известном рабочем коммите
-и дождитесь Cloud Build. Это откатывает код, но не данные, IAM и привязки секретов.
+и дождитесь Cloud Build. Это откатывает код и несекретные настройки из JSON;
+credentials, заданные вручную, сохраняются. Данные и IAM не откатываются.
 
 ## Локальная проверка релизного конфига
 

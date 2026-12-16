@@ -48,17 +48,20 @@ class ReleasePipelineTest(unittest.TestCase):
             "_RUNTIME_SERVICE_ACCOUNT": "bridge-runtime@test-bridge-123.iam.gserviceaccount.com",
             "_FUNCTION_BUILD_SERVICE_ACCOUNT": "bridge-build@test-bridge-123.iam.gserviceaccount.com",
             "_STAGE_BUCKET": "test-bridge-123-source",
-            "_BOT_TOKEN_SECRET_VERSION": "telegram-bot-token:1",
-            "_WEBHOOK_SECRET_VERSION": "telegram-webhook-secret:1",
-            "_IDENTITY_API_KEY_SECRET_VERSION": "identity-platform-api-key:1",
         }
         self.record = self.workspace / "gcloud-calls.jsonl"
+        self.flags_record = self.workspace / 'gcloud-flags.json'
         tools_dir = self.workspace / "tools"
         tools_dir.mkdir()
         fake_gcloud = tools_dir / "gcloud"
         fake_gcloud.write_text(
             "#!/usr/bin/env python3\n"
             "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "for arg in sys.argv[1:]:\n"
+            "    if arg.startswith('--flags-file='):\n"
+            "        flags = json.loads(Path(arg.split('=', 1)[1]).read_text())\n"
+            "        Path(os.environ['TEST_FLAGS_RECORD']).write_text(json.dumps(flags))\n"
             "with open(os.environ['TEST_GCLOUD_RECORD'], 'a') as f:\n"
             "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
             "sys.exit(int(os.environ.get('TEST_GCLOUD_EXIT', '0')))\n"
@@ -68,6 +71,7 @@ class ReleasePipelineTest(unittest.TestCase):
             **os.environ,
             "PATH": str(tools_dir) + os.pathsep + os.environ["PATH"],
             "TEST_GCLOUD_RECORD": str(self.record),
+            "TEST_FLAGS_RECORD": str(self.flags_record),
         }
 
     def substitute(self, value):
@@ -124,11 +128,12 @@ class ReleasePipelineTest(unittest.TestCase):
             "--stage-bucket=test-bridge-123-source",
             "--docker-repository=projects/test-bridge-123/locations/europe-west1/repositories/telegram-dot-bridge",
             "--update-labels=release=v1-2-3,commit=" + "a" * 40,
-            "--env-vars-file=deploy/runtime.env.json",
-            "--update-secrets=TELEGRAM_BOT_TOKEN=telegram-bot-token:1,TELEGRAM_WEBHOOK_SECRET=telegram-webhook-secret:1,IDENTITY_PLATFORM_API_KEY=identity-platform-api-key:1",
         ]:
             self.assertIn(argument, args)
-        self.assertFalse(any("unauthenticated" in arg for arg in args))
+        self.assertEqual(sum(arg.startswith('--flags-file=') for arg in args), 1)
+        self.assertEqual(json.loads(self.flags_record.read_text()), {'--update-env-vars': self.runtime_settings})
+        forbidden = ('--env-vars-file', '--set-env-vars', '--clear-env-vars', '--remove-env-vars', '--set-secrets', '--update-secrets', '--clear-secrets', '--remove-secrets')
+        self.assertFalse(any(arg.startswith(forbidden) or 'unauthenticated' in arg for arg in args))
 
     def test_rejects_non_release_tags_and_shell_input(self):
         for tag in ["", "main", "1.2.3", "v1.2", "v1.2.3-rc1", "v1.2.3+build", "v01.2.3", "v1.2.3\n", 'v1.2.3; touch injected']:
@@ -149,7 +154,7 @@ class ReleasePipelineTest(unittest.TestCase):
         self.assert_blocked("validate-release")
 
     def test_requires_each_deployment_parameter(self):
-        required = ["PROJECT_ID", "_REGION", "_RUNTIME", "_ENTRY_POINT", "_RUNTIME_SERVICE_ACCOUNT", "_FUNCTION_BUILD_SERVICE_ACCOUNT", "_STAGE_BUCKET", "_ARTIFACT_REPOSITORY", "_RUNTIME_ENV_FILE", "_BOT_TOKEN_SECRET_VERSION", "_WEBHOOK_SECRET_VERSION", "_IDENTITY_API_KEY_SECRET_VERSION"]
+        required = ["PROJECT_ID", "_REGION", "_RUNTIME", "_ENTRY_POINT", "_RUNTIME_SERVICE_ACCOUNT", "_FUNCTION_BUILD_SERVICE_ACCOUNT", "_STAGE_BUCKET", "_ARTIFACT_REPOSITORY", "_RUNTIME_ENV_FILE"]
         for key in required:
             with self.subTest(key=key):
                 original = self.values[key]
@@ -181,14 +186,10 @@ class ReleasePipelineTest(unittest.TestCase):
         self.assertEqual(result.returncode, 8)
         self.assertFalse(self.record.exists())
 
-    def test_rejects_unpinned_secret_and_incomplete_runtime_config(self):
-        self.values['_BOT_TOKEN_SECRET_VERSION'] = 'telegram-bot-token:latest'
-        self.assert_blocked('validate-release')
-        self.values['_BOT_TOKEN_SECRET_VERSION'] = 'telegram-bot-token:1'
-        self.runtime_settings['TELEGRAM_BOT_TOKEN'] = 'must-never-be-committed'
-        self.runtime_file.write_text(json.dumps(self.runtime_settings))
-        self.assert_blocked('validate-release')
-        del self.runtime_settings['TELEGRAM_BOT_TOKEN']
+    def test_rejects_inline_credentials_and_incomplete_runtime_config(self):
+        for credential in ['TELEGRAM_BOT_TOKEN', 'TELEGRAM_WEBHOOK_SECRET', 'IDENTITY_PLATFORM_API_KEY']:
+            self.runtime_file.write_text(json.dumps({**self.runtime_settings, credential: 'must-never-be-committed'}))
+            self.assert_blocked('validate-release')
         self.runtime_settings['GCP_PROJECT_ID'] = 'other-project'
         self.runtime_file.write_text(json.dumps(self.runtime_settings))
         self.assert_blocked('validate-release')
@@ -211,6 +212,36 @@ class ReleasePipelineTest(unittest.TestCase):
             with self.subTest(settings=list(change)):
                 self.runtime_file.write_text(json.dumps({**self.runtime_settings, **change}))
                 self.assert_blocked('validate-release')
+
+    def test_deploy_merge_preserves_manual_runtime_credentials(self):
+        existing = {
+            'TELEGRAM_BOT_TOKEN': 'test-operator-bot-token',
+            'TELEGRAM_WEBHOOK_SECRET': 'test-operator-webhook-secret',
+            'IDENTITY_PLATFORM_API_KEY': 'test-operator-identity-key',
+            'OPERATOR_SETTING': 'keep-this',
+        }
+        step, result = self.run_pipeline()
+        self.assertEqual(step, 'complete', result.stderr)
+        flags = json.loads(self.flags_record.read_text())
+        self.assertEqual(set(flags), {'--update-env-vars'})
+        update = flags['--update-env-vars']
+        self.assertFalse(set(update) & set(existing))
+        merged = {**existing, **update}  # gcloud's documented --update-env-vars contract
+        for key, value in existing.items():
+            self.assertEqual(merged[key], value)
+            self.assertNotIn(value, self.flags_record.read_text())
+            self.assertNotIn(value, result.stdout + result.stderr)
+        self.assertFalse(any('SECRET_VERSION' in key for key in self.config['substitutions']))
+
+    def test_json_config_with_commas_quotes_and_shell_syntax_is_preserved(self):
+        clients = json.dumps([{'id': 'public', 'name': 'Client, "quoted"; $(touch injected)', 'redirectUris': ['https://client.example/callback']}])
+        self.runtime_settings['MCP_OAUTH_CLIENTS'] = clients
+        self.runtime_file.write_text(json.dumps(self.runtime_settings))
+        step, result = self.run_pipeline()
+        self.assertEqual(step, 'complete', result.stderr)
+        flags = json.loads(self.flags_record.read_text())
+        self.assertEqual(flags['--update-env-vars']['MCP_OAUTH_CLIENTS'], clients)
+        self.assertFalse((self.workspace / 'injected').exists())
 
 
 if __name__ == "__main__":

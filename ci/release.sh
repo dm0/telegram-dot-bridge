@@ -13,7 +13,7 @@ mode=${1:-validate}
 for setting in RELEASE_PROJECT RELEASE_REGION RELEASE_FUNCTION RELEASE_RUNTIME \
   RELEASE_ENTRY_POINT RELEASE_SOURCE RELEASE_RUNTIME_SA RELEASE_FUNCTION_BUILD_SA \
   RELEASE_STAGE_BUCKET RELEASE_ARTIFACT_REPOSITORY RELEASE_MAX_INSTANCES \
-  RELEASE_ENV_FILE RELEASE_BOT_SECRET RELEASE_WEBHOOK_SECRET RELEASE_IDENTITY_SECRET; do
+  RELEASE_ENV_FILE; do
   [[ -n ${!setting:-} ]] || fail "Required build setting is empty: $setting"
 done
 
@@ -38,9 +38,6 @@ done
 [[ -d $RELEASE_SOURCE && ! -L $RELEASE_SOURCE ]] || fail 'Application source directory does not exist.'
 [[ -f $RELEASE_SOURCE/.gcloudignore ]] || fail 'Application must define its .gcloudignore before release.'
 [[ $RELEASE_ENV_FILE =~ ^deploy/[A-Za-z0-9._-]+\.json$ && -f $RELEASE_ENV_FILE ]] || fail 'Runtime JSON configuration is missing.'
-for reference in "$RELEASE_BOT_SECRET" "$RELEASE_WEBHOOK_SECRET" "$RELEASE_IDENTITY_SECRET"; do
-  [[ $reference =~ ^[A-Za-z0-9_-]+:[1-9][0-9]*$ ]] || fail 'Secrets require a name:version reference with an explicit numeric version.'
-done
 python3 ci/validate-env.py "$RELEASE_ENV_FILE" "$RELEASE_PROJECT" "$RELEASE_REGION"
 
 if [[ $mode == validate ]]; then
@@ -48,8 +45,14 @@ if [[ $mode == validate ]]; then
   exit 0
 fi
 
-# Invocation IAM is managed separately. Runtime configuration is committed to
-# the build source; only Secret Manager references are passed to gcloud.
+# Merge only the committed, non-secret settings. --env-vars-file would replace
+# operator-managed credentials as well. A structured flags file preserves commas
+# and quotes in JSON-valued settings such as MCP_OAUTH_CLIENTS without shell eval.
+release_env_flags=$(mktemp)
+trap 'rm -f -- "$release_env_flags"' EXIT
+python3 ci/validate-env.py "$RELEASE_ENV_FILE" "$RELEASE_PROJECT" "$RELEASE_REGION" "$release_env_flags"
+
+# Invocation IAM and credential values are managed manually on the function.
 # Google label values cannot contain dots, so record v1.2.3 as v1-2-3.
 gcloud functions deploy "$RELEASE_FUNCTION" \
   --quiet \
@@ -66,7 +69,6 @@ gcloud functions deploy "$RELEASE_FUNCTION" \
   --docker-repository="projects/$RELEASE_PROJECT/locations/$RELEASE_REGION/repositories/$RELEASE_ARTIFACT_REPOSITORY" \
   --min-instances=0 \
   --max-instances="$RELEASE_MAX_INSTANCES" \
-  --env-vars-file="$RELEASE_ENV_FILE" \
-  --update-secrets="TELEGRAM_BOT_TOKEN=$RELEASE_BOT_SECRET,TELEGRAM_WEBHOOK_SECRET=$RELEASE_WEBHOOK_SECRET,IDENTITY_PLATFORM_API_KEY=$RELEASE_IDENTITY_SECRET" \
+  --flags-file="$release_env_flags" \
   --update-labels="release=${RELEASE_TAG//./-},commit=$RELEASE_COMMIT" \
   --serve-all-traffic-latest-revision

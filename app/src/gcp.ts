@@ -11,6 +11,7 @@ import { registeredClients } from './auth/clients.js';
 import type { Config, Dependencies, Store } from './model.js';
 
 export const required = (name: string) => {
+  // Operator-managed runtime variables. No Secret Manager API lookup is needed.
   const value = process.env[name];
   if (!value) throw new Error(`Missing setting ${name}`);
   return value;

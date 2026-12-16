@@ -59,7 +59,10 @@ def validate(value, project, region):
 
 if __name__ == '__main__':
     try:
-        validate(json.loads(Path(sys.argv[1]).read_text()), sys.argv[2], sys.argv[3])
+        settings = json.loads(Path(sys.argv[1]).read_text())
+        validate(settings, sys.argv[2], sys.argv[3])
+        if len(sys.argv) == 5:
+            Path(sys.argv[4]).write_text(json.dumps({'--update-env-vars': settings}))
     except (ValueError, KeyError, IndexError, OSError):
         # Never echo runtime values or parsed input in CI logs.
         sys.exit('Invalid runtime settings; see deploy/runtime.env.example.json and README.md')
