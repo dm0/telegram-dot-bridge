@@ -7,6 +7,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Changed
+
+- Expire OAuth grants after 30 days of inactivity. Authenticated MCP requests and successful token refreshes extend the inactivity deadline.
+
 ## [0.1.5] - 2026-12-16
 
 ### Added

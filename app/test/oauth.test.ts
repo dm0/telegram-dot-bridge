@@ -232,6 +232,32 @@ test('expired access can refresh, expired grant cannot; disabled user cannot ref
   assert.equal((await other.refresh(old.refresh_token)).status, 400);
 });
 
+test('only authenticated activity extends the OAuth grant across the original 30-day deadline', async () => {
+  const day = 86_400_000;
+  const minute = 60_000;
+  const f = await fixture();
+  const original = await f.tokens();
+  f.advance(29 * day);
+  const refreshed = await f.refresh(original.refresh_token);
+  assert.equal(refreshed.status, 200);
+  const next = await refreshed.json() as typeof original;
+  f.advance(5 * minute);
+  await f.restart();
+  assert.equal((await f.mcp(next.access_token)).status, 200);
+
+  // The token refresh alone would already be 30 days old.
+  f.advance(30 * day - 4 * minute);
+  const stillActive = await f.refresh(next.refresh_token);
+  assert.equal(stillActive.status, 200);
+  const latest = await stillActive.json() as typeof original;
+
+  f.advance(30 * day - 1);
+  assert.equal((await f.mcp(latest.access_token)).status, 401);
+  assert.equal((await f.refresh(latest.refresh_token, { resource: 'https://other.example/mcp' })).status, 400);
+  f.advance(1);
+  assert.equal((await f.refresh(latest.refresh_token)).status, 400);
+});
+
 test('Identity Toolkit adapter verifies project token signature/revocation/provider and user status via Admin SDK', async () => {
   const calls: { url: string; body: any }[] = [];
   let claims: any = { uid: cfg.allowedSubject, email_verified: true, auth_time: 100, firebase: { sign_in_provider: 'google.com' } };

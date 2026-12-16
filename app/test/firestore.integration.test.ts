@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { Firestore } from '@google-cloud/firestore';
 import { FirestoreStore } from '../src/gcp.js';
-import { OAuthStore, digest } from '../src/auth/store.js';
+import { OAuthStore, digest, type Flow } from '../src/auth/store.js';
 
 const emulator = process.env.FIRESTORE_EMULATOR_HOST;
 test('real Firestore transactions consume code and rotate refresh exactly once across store instances', { skip: !emulator, timeout: 60_000 }, async () => {
@@ -29,15 +29,16 @@ test('real Firestore transactions consume code and rotate refresh exactly once a
     ]);
     assert.equal(exchanges.filter(Boolean).length, 1);
     const tokens = exchanges.find(Boolean)!;
-    assert.equal((await second.access(tokens.access_token))?.sub, 'owner');
+    const matchesGrant = (flow: Flow) => flow.authorization.resource === binding.resource;
+    assert.equal((await second.access(tokens.access_token, matchesGrant))?.sub, 'owner');
     const rotations = await Promise.all([
       first.rotate(tokens.refresh_token, binding), second.rotate(tokens.refresh_token, binding),
     ]);
     assert.equal(rotations.filter(Boolean).length, 1);
     // The losing concurrent use is an authenticated replay and revokes the family.
-    assert.equal(await first.access(tokens.access_token), undefined);
+    assert.equal(await first.access(tokens.access_token, matchesGrant), undefined);
     const refreshed = rotations.find(Boolean)!;
-    assert.equal(await second.access(refreshed.access_token), undefined);
+    assert.equal(await second.access(refreshed.access_token, matchesGrant), undefined);
     const record = (await db.collection(collection).get()).docs[0]!.data();
     assert.equal(record.phase, 'grant'); assert.equal(record.revoked, true);
     assert.equal(typeof record.deleteAfter.toMillis(), 'number');

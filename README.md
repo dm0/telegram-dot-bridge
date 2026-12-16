@@ -454,8 +454,10 @@ runtime variables. JSON-значения с запятыми и кавычкам
 Cookie входа `Secure`, `HttpOnly`, `SameSite=Lax` живёт десять минут. Google state
 привязан к cookie и погашается один раз. Consent POST проверяет Origin и CSRF.
 Code живёт две минуты и атомарно погашается с проверкой client, redirect URI,
-issuer, resource и PKCE. Access token живёт десять минут; grant и refresh — 30 дней
-без продления общего срока. Refresh token ротируется при использовании.
+issuer, resource и PKCE. Access token живёт десять минут. Разрешение действует 30
+дней с последнего запроса к MCP с действительным access token или успешного обмена
+refresh token. После этого срока без активности нужен новый вход. Refresh token
+ротируется при использовании.
 
 Подтверждённый replay старого refresh token отзывает семью, включая access tokens
 и её MCP-подписку. Для защиты от поддельного replay MAC старого поколения проверяется

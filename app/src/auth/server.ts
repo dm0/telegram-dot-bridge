@@ -36,10 +36,8 @@ export function oauthServer(config: Config, dependencies: { store: Store; now():
   };
   return {
     async authenticate(token: string): Promise<Principal> {
-      const principal = await store.access(token);
-      if (!principal || principal.sub !== config.allowedSubject) throw new Error('Invalid OAuth access token');
-      const grant = await store.read(principal.grantId!);
-      if (!grant || !currentBinding(grant)) throw new Error('Wrong OAuth resource');
+      const principal = await store.access(token, currentBinding);
+      if (!principal) throw new Error('Invalid OAuth access token');
       return principal;
     },
     async checkSubscription(subscription: Subscription) {
@@ -140,7 +138,7 @@ export function oauthServer(config: Config, dependencies: { store: Store; now():
     <main class="container">
       <article aria-labelledby="consent-title">
         <h1 id="consent-title">Подключить Telegram к ${escape(client.name)}?</h1>
-        <p>Плагин получит доступ к личному чату с твоим Telegram-ботом на 30 дней.</p>
+        <p>Плагин получит доступ к личному чату с твоим Telegram-ботом. После 30 дней без использования нужно будет войти снова.</p>
         <ul>
           <li>Читать сообщения, которые ты отправляешь боту.</li>
           <li>Отправлять один ответ на каждое сообщение, в том числе в фоне.</li>

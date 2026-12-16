@@ -6,7 +6,7 @@ export const random = () => randomBytes(32).toString('base64url');
 export const digest = (value: string) => Buffer.from(hash(value), 'hex').toString('base64url');
 export const LOGIN_LIFETIME = 600_000;
 const ACCESS_LIFETIME = 600_000;
-const GRANT_LIFETIME = 30 * 86_400_000;
+const GRANT_IDLE_TIMEOUT = 30 * 86_400_000;
 export interface Authorization {
   clientId: string; redirectUri: string; state: string | null; issuer: string;
   resource: string; scope: 'telegram:reply'; challenge: string;
@@ -94,7 +94,7 @@ export class OAuthStore {
       if (!this.live(flow) || flow.phase !== 'code' || !flow.uid || flow.authenticatedAt === undefined || !equal(flow.codeHash ?? '', hash(code)) ||
           !equal(flow.authorization.challenge, digest(verifier)) ||
           Object.entries(binding).some(([field, value]) => flow.authorization[field as keyof Authorization] !== value)) return { value: flow!, result: undefined };
-      const result = this.tokens(id, { ...flow, phase: 'grant', codeHash: '', seed, generation: 0, revoked: false, expiresAt: this.now() + GRANT_LIFETIME }, seed)!;
+      const result = this.tokens(id, { ...flow, phase: 'grant', codeHash: '', seed, generation: 0, revoked: false, expiresAt: this.now() + GRANT_IDLE_TIMEOUT }, seed)!;
       return { value: result.flow, result: result.tokens };
     });
   }
@@ -112,15 +112,27 @@ export class OAuthStore {
           Object.entries(binding).some(([field, value]) => flow.authorization[field as keyof Authorization] !== value)) return { value: flow!, result: undefined };
       if (generation < flow.generation!) return { value: { ...flow, revoked: true }, result: undefined };
       if (generation !== flow.generation) return { value: flow, result: undefined };
-      const result = this.tokens(id, { ...flow, generation: generation + 1 }, seed);
+      const expiresAt = Math.max(flow.expiresAt, this.now() + GRANT_IDLE_TIMEOUT);
+      const result = this.tokens(id, { ...flow, generation: generation + 1, expiresAt }, seed);
       return { value: result?.flow ?? flow, result: result?.tokens };
     });
   }
-  async access(token: string): Promise<Principal | undefined> {
+  async access(token: string, matchesGrant: (flow: Flow) => boolean): Promise<Principal | undefined> {
     const match = accessPattern.exec(token); if (!match) return undefined;
-    const id = match[1]!; const flow = await this.read(id);
-    if (!flow || flow.phase !== 'grant' || flow.revoked || !flow.uid) return undefined;
-    const access = flow.access?.find(entry => equal(entry.hash, hash(token)) && entry.expiresAt > this.now());
-    return access ? { sub: flow.uid, grantId: id, expiresAt: Math.min(access.expiresAt, flow.expiresAt) } : undefined;
+    const id = match[1]!;
+    const tokenHash = hash(token);
+    return this.store.change<Flow, Principal | undefined>(key(id), flow => {
+      const now = this.now();
+      if (!flow || flow.expiresAt <= now || flow.phase !== 'grant' || flow.revoked || !flow.uid || !matchesGrant(flow)) {
+        return { value: undefined, result: undefined };
+      }
+      const access = flow.access?.find(entry => entry.expiresAt > now && equal(entry.hash, tokenHash));
+      if (!access) return { value: undefined, result: undefined };
+      const expiresAt = Math.max(flow.expiresAt, now + GRANT_IDLE_TIMEOUT);
+      return {
+        value: expiresAt > flow.expiresAt ? { ...flow, expiresAt } : undefined,
+        result: { sub: flow.uid, grantId: id, expiresAt: Math.min(access.expiresAt, expiresAt) },
+      };
+    });
   }
 }
