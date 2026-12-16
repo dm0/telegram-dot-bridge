@@ -1,5 +1,6 @@
 import express from 'express';
 import { parse as parseCookie } from 'cookie';
+import { readFileSync } from 'node:fs';
 import { equal } from '../security.js';
 import type { Config, Principal, Store, Subscription } from '../model.js';
 import { GoogleSignInError, type Identity } from './google.js';
@@ -12,6 +13,8 @@ const escape = (text: string) => text.replace(/[&<>"']/g, char => ({ '&': '&amp;
 const cookie = (req: express.Request) => parseCookie(req.headers.cookie ?? '')[COOKIE];
 const pkceVerifier = /^[A-Za-z0-9._~-]{43,128}$/;
 const pkceChallenge = /^[A-Za-z0-9_-]{43}$/;
+const consentStyles = readFileSync(new URL(import.meta.resolve('@picocss/pico/css/pico.min.css')), 'utf8') +
+  '\nmain.container { max-width: 42rem; padding-block-start: clamp(1.25rem, 8vh, 4rem); }\n';
 
 export function oauthServer(config: Config, dependencies: { store: Store; now(): number; identity: Identity; fetchClient?: typeof fetch }) {
   const { identity } = dependencies;
@@ -111,13 +114,48 @@ export function oauthServer(config: Config, dependencies: { store: Store; now():
           else reject(failure);
         }
       });
+      router.get('/oauth/consent/consent.css', (_req, res) => res.type('css').send(consentStyles));
       router.get('/oauth/consent', async (req, res) => {
         const read = await store.browser(cookie(req), 'consent');
         if (!read || read.flow.uid !== config.allowedSubject) { res.sendStatus(400); return; }
         const client = await clients(read.flow.authorization.clientId);
         if (!client?.redirectUris.includes(read.flow.authorization.redirectUri)) { res.sendStatus(400); return; }
+        const callbackOrigin = new URL(read.flow.authorization.redirectUri).origin;
+        if (!/^https:\/\/(?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::\d+)?$/.test(callbackOrigin)) { res.sendStatus(400); return; }
         const csrf = digest(`consent:${cookie(req)}`);
-        res.type('html').send(`<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Telegram ↔ Dot</title><body><main><h1>Подключить Telegram к ${escape(client.name)}?</h1><p>Разрешить читать сообщения из вашей лички с ботом и отправлять один ответ на каждое сообщение.</p><p>Доступ предоставляется на 30 дней. Ответы могут отправляться в фоне.</p><form method="post" action="${escape(config.publicUrl)}/oauth/consent"><input type="hidden" name="csrf" value="${csrf}"><button name="decision" value="allow">Разрешить</button> <button name="decision" value="deny">Отмена</button></form></main></body></html>`);
+        // A no-referrer document submits the form with a null Origin in browsers.
+        // Chromium also checks form-action on the redirect after form submission.
+        res.set('Referrer-Policy', 'same-origin');
+        res.set('Content-Security-Policy', `default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self' ${callbackOrigin}`);
+        res.type('html').send(`<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <link rel="stylesheet" href="/oauth/consent/consent.css">
+    <title>Подключение Telegram к ${escape(client.name)}</title>
+  </head>
+  <body>
+    <main class="container">
+      <article aria-labelledby="consent-title">
+        <h1 id="consent-title">Подключить Telegram к ${escape(client.name)}?</h1>
+        <p>Плагин получит доступ к личному чату с твоим Telegram-ботом на 30 дней.</p>
+        <ul>
+          <li>Читать сообщения, которые ты отправляешь боту.</li>
+          <li>Отправлять один ответ на каждое сообщение, в том числе в фоне.</li>
+        </ul>
+        <form method="post" action="/oauth/consent">
+          <input type="hidden" name="csrf" value="${csrf}">
+          <div class="grid">
+            <button type="submit" name="decision" value="allow">Разрешить</button>
+            <button type="submit" name="decision" value="deny" class="secondary outline">Отмена</button>
+          </div>
+        </form>
+      </article>
+    </main>
+  </body>
+</html>`);
       });
       const form = express.urlencoded({ extended: false, limit: '8kb', parameterLimit: 12 });
       router.post('/oauth/consent', form, async (req, res) => {

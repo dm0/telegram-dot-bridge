@@ -81,6 +81,8 @@ async function fixture() {
     assert.equal(callback.status, 303);
     const page = await get('/oauth/consent', { Cookie: cookie });
     const html = await page.text(); assert.equal(page.status, 200);
+    assert.equal(page.headers.get('referrer-policy'), 'same-origin');
+    assert.match(page.headers.get('content-security-policy')!, /form-action 'self' https:\/\/chatgpt\.com$/);
     const csrf = /name="csrf" value="([^"]+)"/.exec(html)![1]!;
     return { cookie, csrf, callback, googleState };
   };
@@ -163,7 +165,12 @@ test('Google callback requires cookie and state, is one use, and enforces the al
 
 test('consent requires CSRF and same origin; denial returns no code', async () => {
   const f = await fixture(); const login = await f.consent();
+  const styles = await f.get('/oauth/consent/consent.css');
+  assert.equal(styles.status, 200);
+  assert.match(styles.headers.get('content-type')!, /^text\/css/);
+  await styles.arrayBuffer();
   assert.equal((await f.form('/oauth/consent', { decision: 'allow', csrf: login.csrf }, { Cookie: login.cookie, Origin: 'https://evil.example' })).status, 403);
+  assert.equal((await f.form('/oauth/consent', { decision: 'allow', csrf: login.csrf }, { Cookie: login.cookie, Origin: 'null' })).status, 403);
   assert.equal((await f.form('/oauth/consent', { decision: 'allow', csrf: 'wrong' }, { Cookie: login.cookie, Origin: cfg.publicUrl })).status, 403);
   const denied = await f.form('/oauth/consent', { decision: 'deny', csrf: login.csrf }, { Cookie: login.cookie, Origin: cfg.publicUrl });
   const url = new URL(denied.headers.get('location')!);

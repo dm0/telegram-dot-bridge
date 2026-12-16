@@ -10,6 +10,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Added
 
 - Log categorized Google OAuth callback failures without including authorization codes, tokens, user identifiers, or upstream error messages.
+- Style the OAuth consent page with a locally served Pico CSS stylesheet.
+
+### Fixed
+
+- Fix browser submission of the OAuth consent form and its redirect to the registered callback while retaining origin and CSRF validation.
 
 ## [0.1.4] - 2026-12-16
 
