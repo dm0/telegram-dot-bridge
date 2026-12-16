@@ -7,7 +7,7 @@ export interface Subscription {
 }
 export interface Reply {
   state: 'sending' | 'sent' | 'unknown'; hash: string; startedAt: number;
-  messageId?: number; text?: string;
+  messageId?: number; text?: string; finishedAt?: number;
 }
 export interface FamilyGroup {
   chatId: string; userIds: string[]; botUsername: string; botId: string;
@@ -23,6 +23,7 @@ export interface Message {
   subscriptionId: string; epoch: string; owner: string;
   delivery: 'pending' | 'delivered' | 'stopped' | 'exhausted';
   attempts: number; leaseUntil?: number; leaseToken?: string; reply?: Reply;
+  replies?: (Reply & { id: string })[];
   // Keep the Firestore field used for scoped history and its existing index.
   family?: RouteContext;
 }

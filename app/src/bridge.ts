@@ -3,11 +3,11 @@ import express from 'express';
 import packageInfo from '../package.json' with { type: 'json' };
 import { Webhook } from 'standardwebhooks';
 import { callbackUrl, equal, hash } from './security.js';
-import { FAMILY_HISTORY_LIMIT, FAMILY_RETENTION, chatRoute, familyContext, familyHistoryStart, privateTopicContext, telegramId } from './family.js';
+import { FAMILY_HISTORY_LIMIT, EVENT_RETENTION, chatRoute, familyContext, familyHistoryStart, privateTopicContext, telegramId } from './family.js';
 import { groupAccess, handleAccess } from './access.js';
 import { connectCommand, observeRoute, recentRoutes, RECENT_ROUTE_TTL, ROUTE_LIST_LIMIT, routeChatTitle } from './recent-routes.js';
 import { observeGuestTest } from './guest-diagnostics.js';
-import { Fault, type Config, type Dependencies, type FamilyGroup, type Message, type Principal, type Subscription } from './model.js';
+import { Fault, type Config, type Dependencies, type FamilyGroup, type Message, type Principal, type Reply, type Subscription } from './model.js';
 
 const EVENT = 'telegram.message.received';
 const DAY = 86_400_000;
@@ -27,6 +27,14 @@ const eventKey = (id: string) => {
 };
 const toolResult = (result: unknown) => ({ content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result });
 const idSchema = { type: 'string', pattern: '^tg_[0-9]+$' };
+const replyIdPattern = '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$';
+const replyIdRegex = new RegExp(replyIdPattern);
+const KEYED_REPLY_LIMIT = 4;
+const findReply = (message: Message, id?: string): Reply | undefined =>
+  id === undefined ? message.reply : message.replies?.find(reply => reply.id === id);
+const finalReply = (message: Message) => findReply(message, 'final') ?? message.reply;
+const replyState = (reply: Reply, now: number) =>
+  reply.state === 'sending' && now - reply.startedAt > 30_000 ? 'unknown' : reply.state;
 const subscriptionId = (owner: string, url: string, chat: string, route?: string) =>
   `sub_${hash(JSON.stringify([owner, url, EVENT, { chat_id: chat, route_key: route }]))}`;
 const subscriptionKey = (route?: string) => route ? `subscription:${route}` : 'subscription';
@@ -248,7 +256,7 @@ export function createApp(config: Config, deps: Dependencies) {
     const message = await deps.store.get<Message>(eventKey(id));
     const group = await familyGroup(message?.chatId);
     if (!message || message.owner !== principal.sub || !allowsMessage(message, group) ||
-        message.createdAt + (message.family ? FAMILY_RETENTION : DAY) <= deps.now()) throw new Fault(-32602, 'Event unavailable');
+        message.createdAt + EVENT_RETENTION <= deps.now()) throw new Fault(-32602, 'Event unavailable');
     const subscription = await deps.store.get<Subscription>(subscriptionKey(message.family?.routeKey));
     if (
         !subscription?.active || subscription.owner !== config.allowedSubject || subscription.expiresAt <= deps.now() ||
@@ -256,6 +264,47 @@ export function createApp(config: Config, deps: Dependencies) {
         (subscription.grantId && subscription.grantId !== principal.grantId) || !await deps.checkSubscription(subscription) ||
         !await groupStillPrivate(message.chatId, message.family?.threadId)) throw new Fault(-32602, 'Event unavailable');
     return { message, group };
+  }
+
+  async function sendReply(message: Message, text: string, replyId?: string) {
+    const key = eventKey(message.eventId);
+    const textHash = hash(text);
+    const reservation = await deps.store.change<Message, { claimed: boolean; reply: Reply }>(key, current => {
+      if (!current || current.createdAt + EVENT_RETENTION <= deps.now()) throw new Fault(-32602, 'Event unavailable');
+      const existing = findReply(current, replyId);
+      if (existing) {
+        if (existing.hash !== textHash) throw new Fault(-32602, 'A reply with different text is already reserved');
+        return { value: undefined, result: { claimed: false, reply: existing } };
+      }
+      if (replyId !== undefined && (current.replies?.length ?? 0) >= KEYED_REPLY_LIMIT) {
+        throw new Fault(-32602, 'Limit of four explicit replies for this event reached');
+      }
+      const reply: Reply = { state: 'sending', hash: textHash, startedAt: deps.now() };
+      const value = replyId === undefined ? { ...current, reply }
+        : { ...current, replies: [...(current.replies ?? []), { ...reply, id: replyId }] };
+      return { value, result: { claimed: true, reply } };
+    });
+
+    let reply = reservation.reply;
+    if (reservation.claimed) {
+      // Keep the reservation even if Telegram's result is lost. Other IDs can still be used.
+      try {
+        if (!allowsMessage(message, await familyGroup(message.chatId)) ||
+            message.createdAt + EVENT_RETENTION <= deps.now()) throw new Error('Message access revoked');
+        const messageId = await deps.sendTelegram(message.chatId, message.messageId, text, message.family?.threadId);
+        reply = { ...reply, state: 'sent', finishedAt: deps.now(), messageId, ...(message.family && (replyId === undefined || replyId === 'final') ? { text } : {}) };
+      } catch { reply = { ...reply, state: 'unknown' }; }
+      await deps.store.change<Message, void>(key, current => {
+        if (!current) throw new Fault(-32602, 'Event unavailable');
+        const value = replyId === undefined ? { ...current, reply }
+          : { ...current, replies: current.replies!.map(item => item.id === replyId ? { ...reply, id: replyId } : item) };
+        return { value, result: undefined };
+      });
+    }
+    return toolResult({
+      event_id: message.eventId, ...(replyId !== undefined ? { reply_id: replyId } : {}),
+      state: replyState(reply, deps.now()), ...(reply.messageId ? { message_id: reply.messageId } : {}),
+    });
   }
 
   async function rpc(method: string, params: Record<string, any>, principal: Principal): Promise<unknown> {
@@ -306,8 +355,11 @@ export function createApp(config: Config, deps: Dependencies) {
           annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
           securitySchemes: [{ type: 'oauth2', scopes: ['telegram:reply'] }],
           _meta: { securitySchemes: [{ type: 'oauth2', scopes: ['telegram:reply'] }] } },
-        { name: 'send_reply', description: 'Send one text reply to the chat and thread bound to a Telegram event. Repeated calls never send a second reply; unknown means delivery could not be confirmed.',
-          inputSchema: { type: 'object', properties: { event_id: idSchema, text: { type: 'string', minLength: 1, maxLength: 4096 } }, required: ['event_id', 'text'], additionalProperties: false },
+        { name: 'send_reply', description: 'Send a text reply to the saved chat and thread. Use distinct stable reply_id values for progress updates and final for the final answer. Retry the same reply_id with the same text only; unknown means delivery could not be confirmed. Omit reply_id for the original single reply.',
+          inputSchema: { type: 'object', properties: {
+            event_id: idSchema, text: { type: 'string', minLength: 1, maxLength: 4096 },
+            reply_id: { type: 'string', pattern: replyIdPattern, maxLength: 64, description: 'Stable per-event identifier such as progress-1 or final. Up to four explicit IDs per event.' },
+          }, required: ['event_id', 'text'], additionalProperties: false },
           annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
           securitySchemes: [{ type: 'oauth2', scopes: ['telegram:reply'] }],
           _meta: { securitySchemes: [{ type: 'oauth2', scopes: ['telegram:reply'] }] } },
@@ -323,21 +375,24 @@ export function createApp(config: Config, deps: Dependencies) {
         const { message, group } = await accessibleMessage(args.event_id, principal);
         if (params.name === 'get_message') {
           exact(args, ['event_id']);
-          const original = { event_id: message.eventId, text: message.text, message_id: message.messageId, reply: message.reply?.state ?? 'none' };
+          const original = { event_id: message.eventId, text: message.text, message_id: message.messageId, reply: finalReply(message)?.state ?? 'none' };
           if (!message.family) return toolResult(original);
           const now = deps.now();
           const start = familyHistoryStart(message, now);
           const previous = await deps.store.familyHistory?.(start, message.family.timeline, FAMILY_HISTORY_LIMIT) ?? [];
           const history = previous.filter(item => item.family && item.family.timeline >= start &&
             item.family.timeline < message.family!.timeline && item.family.routeKey === message.family!.routeKey &&
-            item.chatId === message.chatId && item.createdAt + FAMILY_RETENTION > now &&
+            item.chatId === message.chatId && item.createdAt + EVENT_RETENTION > now &&
             item.subscriptionId === message.subscriptionId && item.epoch === message.epoch && allowsMessage(item, group))
-            .reverse().map(item => ({
-              event_id: item.eventId, message_id: item.messageId, user_id: item.userId, text: item.text,
-              ...(item.reply?.state === 'sent' && item.reply.startedAt <= message.createdAt ? {
-                response: { message_id: item.reply.messageId, reply_to_message_id: item.messageId, text: item.reply.text },
-              } : {}),
-            }));
+            .reverse().map(item => {
+              const reply = finalReply(item);
+              return {
+                event_id: item.eventId, message_id: item.messageId, user_id: item.userId, text: item.text,
+                ...(reply?.state === 'sent' && (reply.finishedAt ?? reply.startedAt) <= message.createdAt ? {
+                  response: { message_id: reply.messageId, reply_to_message_id: item.messageId, text: reply.text },
+                } : {}),
+              };
+            });
           const reference = message.family.reference;
           const allowedReference = reference && group &&
             (reference.user_id === group.botId || group.userIds.includes(reference.user_id)) ? reference : undefined;
@@ -345,30 +400,12 @@ export function createApp(config: Config, deps: Dependencies) {
             user_id: message.userId, reply_context: allowedReference, history });
         }
         if (params.name !== 'send_reply') throw new Fault(-32602, 'Unknown tool');
-        exact(args, ['event_id', 'text']);
+        exact(args, ['event_id', 'text', 'reply_id']);
         if (typeof args.text !== 'string' || args.text.length === 0 || args.text.length > 4096) throw new Fault(-32602, 'Invalid text length');
-        const textHash = hash(args.text);
-        const claimed = await deps.store.change<Message, boolean>(eventKey(message.eventId), current => {
-          if (!current) throw new Fault(-32602, 'Event unavailable');
-          if (current.reply) {
-            if (current.reply.hash !== textHash) throw new Fault(-32602, 'A reply with different text is already reserved');
-            return { value: current, result: false };
-          }
-          return { value: { ...current, reply: { state: 'sending', hash: textHash, startedAt: deps.now() } }, result: true };
-        });
-        if (claimed) {
-          // A durable reservation is never released. A process crash/timeout may
-          // leave sending/unknown, but cannot cause a second sendMessage call.
-          let reply: Message['reply'];
-          try {
-            if (!allowsMessage(message, await familyGroup(message.chatId))) throw new Error('Message access revoked');
-            const messageId = await deps.sendTelegram(message.chatId, message.messageId, args.text, message.family?.threadId);
-            reply = { state: 'sent', hash: textHash, startedAt: deps.now(), messageId, ...(message.family ? { text: args.text } : {}) };
-          } catch { reply = { state: 'unknown', hash: textHash, startedAt: deps.now() }; }
-          await deps.store.change<Message, void>(eventKey(message.eventId), current => ({ value: { ...current!, reply }, result: undefined }));
+        if (args.reply_id !== undefined && (typeof args.reply_id !== 'string' || !replyIdRegex.test(args.reply_id))) {
+          throw new Fault(-32602, 'Invalid reply_id');
         }
-        const reply = (await deps.store.get<Message>(eventKey(message.eventId)))!.reply!;
-        return toolResult({ event_id: message.eventId, state: reply.state === 'sending' && deps.now() - reply.startedAt > 30_000 ? 'unknown' : reply.state, ...(reply.messageId ? { message_id: reply.messageId } : {}) });
+        return sendReply(message, args.text, args.reply_id);
       }
       default: throw new Fault(-32601, 'Method not found');
     }
@@ -445,7 +482,7 @@ export function createApp(config: Config, deps: Dependencies) {
           typeof input.text !== 'string' || input.text.length === 0 || input.text.length > 4096 ||
           !Number.isSafeInteger(input.message_id) || input.message_id <= 0 ||
           !Number.isSafeInteger(input.date) || input.date < 0 ||
-          input.date * 1000 < deps.now() - DAY || input.date * 1000 > deps.now() + 60_000) { res.status(200).json({ ok: true }); return; }
+          input.date * 1000 <= deps.now() - EVENT_RETENTION || input.date * 1000 > deps.now() + 60_000) { res.status(200).json({ ok: true }); return; }
       const chatId = telegramId(input.chat?.id);
       const userId = telegramId(input.from?.id);
       const eventId = `tg_${update.update_id}`;
@@ -526,7 +563,7 @@ export function createApp(config: Config, deps: Dependencies) {
         if (!current) throw new Fault(-32602, 'Unknown event');
         if (current.delivery !== 'pending') return { value: undefined, result: null };
         if ((current.leaseUntil ?? 0) > deps.now()) throw new Fault(-32000, 'Delivery in progress');
-        if (current.attempts >= MAX_DELIVERY_ATTEMPTS || current.createdAt + DAY <= deps.now()) return { value: { ...current, delivery: 'exhausted' }, result: null };
+        if (current.attempts >= MAX_DELIVERY_ATTEMPTS || current.createdAt + EVENT_RETENTION <= deps.now()) return { value: { ...current, delivery: 'exhausted' }, result: null };
         const value: Message = { ...current, attempts: current.attempts + 1, leaseToken: token, leaseUntil: deps.now() + DELIVERY_LEASE };
         return { value, result: value };
       });

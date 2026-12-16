@@ -111,3 +111,35 @@ test('recent routes retain the newest observation across Firestore transactions 
     await db.terminate();
   }
 });
+
+test('plain private reply receipts are inside the expiring event and writes do not extend deleteAfter', { skip: !emulator, timeout: 60_000 }, async () => {
+  assert.match(emulator!, /^(127\.0\.0\.1|localhost):[0-9]+$/);
+  const db = new Firestore({ projectId: 'demo-telegram-dot-bridge' });
+  const collection = 'reply_ttl_test_' + randomUUID().replaceAll('-', '');
+  const store = new FirestoreStore(db, collection);
+  const doc = db.collection(collection).doc('event:tg_100');
+  const now = Date.now();
+  try {
+    await store.change<Message, void>(doc.id, () => ({
+      value: {
+        eventId: 'tg_100', updateId: 100, messageId: 100, chatId: '123', userId: '123', text: 'test',
+        timestamp: new Date(now).toISOString(), createdAt: now, subscriptionId: 'sub', epoch: 'epoch',
+        owner: 'owner', delivery: 'delivered', attempts: 1,
+      }, result: undefined,
+    }));
+    const first = (await doc.get()).data()!;
+    assert.equal(first.deleteAfter.toMillis(), now + 86_400_000);
+    await store.change<Message, void>(doc.id, current => ({
+      value: { ...current!, replies: [{ id: 'final', state: 'sent', hash: 'hash', startedAt: now + 600_000, messageId: 101 }] },
+      result: undefined,
+    }));
+    const [only] = (await db.collection(collection).get()).docs;
+    assert.equal(only?.id, doc.id);
+    assert.equal(only?.data().replies[0].messageId, 101);
+    assert.equal(only?.data().deleteAfter.toMillis(), first.deleteAfter.toMillis());
+    assert.equal((await db.collection(collection).get()).size, 1);
+  } finally {
+    await doc.delete();
+    await db.terminate();
+  }
+});

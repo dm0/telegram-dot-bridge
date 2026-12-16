@@ -1,7 +1,7 @@
 import { hash } from './security.js';
 import type { RouteContext, FamilyGroup, Message } from './model.js';
 
-export const FAMILY_RETENTION = 86_400_000;
+export const EVENT_RETENTION = 86_400_000;
 export const FAMILY_HISTORY_LIMIT = 5;
 
 export const familyRouteKey = (chatId: string, threadId: number | null) => `regular:${chatId}:${threadId ?? 'group'}`;
@@ -73,5 +73,5 @@ export function familyContext(input: Record<string, any>, group: FamilyGroup, ev
 
 export function familyHistoryStart(message: Message, now: number): string {
   const topic = message.family!.timeline.split(':', 1)[0];
-  return `${topic}:${String(now - FAMILY_RETENTION).padStart(16, '0')}:`;
+  return `${topic}:${String(now - EVENT_RETENTION).padStart(16, '0')}:`;
 }

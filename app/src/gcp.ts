@@ -7,7 +7,7 @@ import { callbackTransport, hash } from './security.js';
 import { googleIdentity } from './auth/google.js';
 import { oauthServer } from './auth/server.js';
 import { registeredClients } from './auth/clients.js';
-import { FAMILY_RETENTION } from './family.js';
+import { EVENT_RETENTION } from './family.js';
 import { RECENT_ROUTES_KEY } from './recent-routes.js';
 import { telegramTransport } from './telegram.js';
 import type { Config, Dependencies, Message, Store } from './model.js';
@@ -153,7 +153,7 @@ export class FirestoreStore implements Store {
       if (value !== undefined) {
         const data = JSON.parse(JSON.stringify(value));
         if (key.startsWith('oauth:') || key.startsWith('telegram-probe:') || key.startsWith('telegram-admin:') || key.startsWith('telegram-menu:') || key === RECENT_ROUTES_KEY) data.deleteAfter = new Date(data.expiresAt);
-        if (key.startsWith('event:') && data.family) data.deleteAfter = new Date(Math.max(data.createdAt, Date.parse(data.timestamp)) + FAMILY_RETENTION);
+        if (key.startsWith('event:')) data.deleteAfter = new Date(Math.max(data.createdAt, Date.parse(data.timestamp)) + EVENT_RETENTION);
         transaction.set(reference, data);
       }
       return result;

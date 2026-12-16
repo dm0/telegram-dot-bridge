@@ -7,6 +7,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-16
+
+### Added
+
+- Send progress updates and a final Telegram reply using separate, idempotent `reply_id` keys on the same event.
+
+### Changed
+
+- Store bounded reply receipts inside each event, retain only eligible final text for thread history, and assign all new events a fixed Firestore TTL timestamp.
+
 ## [0.7.0] - 2026-12-16
 
 ### Added
@@ -150,7 +160,8 @@ flow still require deployment configuration and acceptance testing.
 - Deployment output is restricted to the function URL to avoid printing manually
   configured runtime credentials in Cloud Build logs.
 
-[Unreleased]: https://github.com/dm0/telegram-dot-bridge/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/dm0/telegram-dot-bridge/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/dm0/telegram-dot-bridge/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/dm0/telegram-dot-bridge/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/dm0/telegram-dot-bridge/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/dm0/telegram-dot-bridge/compare/v0.4.1...v0.5.0

@@ -441,8 +441,12 @@ test('MCP authentication, origin, methods, notifications and discovery', async (
   assert.equal((await f.post('/mcp', {}, { authorization: 'Bearer owner-token', origin: 'https://evil.example' })).status, 403);
   assert.ok((await f.rpc('initialize', { protocolVersion: '2025-03-26' })).result.capabilities.events);
   assert.equal((await f.rpc('events/list')).result.events[0].name, 'telegram.message.received');
-  assert.deepEqual((await f.rpc('tools/list')).result.tools.map((tool: { name: string }) => tool.name).sort(),
+  const { tools } = (await f.rpc('tools/list')).result;
+  assert.deepEqual(tools.map((tool: { name: string }) => tool.name).sort(),
     ['get_message', 'list_unsubscribed_routes', 'send_reply']);
+  const send = tools.find((tool: { name: string }) => tool.name === 'send_reply');
+  assert.deepEqual(send.inputSchema.required, ['event_id', 'text']);
+  assert.equal(send.inputSchema.properties.reply_id.type, 'string');
   assert.equal((await f.post('/mcp', { jsonrpc: '2.0', method: 'notifications/initialized' }, { authorization: 'Bearer owner-token' })).status, 202);
   assert.equal((await f.rpc('no/such/method')).error.code, -32601);
   assert.equal((await f.deliver('tg_42', 'wrong')).status, 401);
@@ -1326,5 +1330,133 @@ test('the single Telegram admin ID gates the private topic, access menu and rout
   const groupUpdate = familyUpdate(f, ++id);
   groupUpdate.message.from.id = 457;
   await f.telegram(groupUpdate);
+  assert.equal(f.deliveries.length, 1);
+});
+
+test('one Telegram topic receives progress and final replies with per-key deduplication', async () => {
+  const f = await fixture(config, [family]);
+  assert.ok((await subscribeFamily(f)).result.id);
+  const incoming = familyUpdate(f, 1201);
+  await f.telegram(incoming);
+  const call = (reply_id: string, text: string, extra = {}) => f.rpc('tools/call', {
+    name: 'send_reply', arguments: { event_id: 'tg_1201', reply_id, text, ...extra },
+  });
+  const original = f.deps.sendTelegram;
+  let markStarted!: () => void;
+  let finish!: () => void;
+  const started = new Promise<void>(resolve => { markStarted = resolve; });
+  const resumed = new Promise<void>(resolve => { finish = resolve; });
+  f.deps.sendTelegram = async (...args) => {
+    if (args[2] === 'Сейчас посмотрю') {
+      markStarted();
+      await resumed;
+    }
+    return (await original(...args)) + (args[2] === 'Итог' ? 1 : 0);
+  };
+  const pending = call('progress-1', 'Сейчас посмотрю');
+  await started;
+  try {
+    const repeated = await call('progress-1', 'Сейчас посмотрю');
+    assert.equal(repeated.result.structuredContent.state, 'sending');
+    assert.equal((await call('progress-1', 'Другой текст')).error.code, -32602);
+  } finally {
+    finish();
+  }
+  assert.equal((await pending).result.structuredContent.state, 'sent');
+  for (const extra of [{ chat_id: '-456' }, { route_key: routeFor(72) }, { thread_id: 72 }]) {
+    assert.equal((await call('final', 'Утечка', extra)).error.code, -32602);
+  }
+  assert.equal((await call('final', 'Итог')).result.structuredContent.state, 'sent');
+  await f.restart();
+  await f.telegram(incoming);
+  assert.equal((await call('progress-1', 'Сейчас посмотрю')).result.structuredContent.message_id, 900);
+  const repeatedFinal = (await call('final', 'Итог')).result.structuredContent;
+  assert.deepEqual(repeatedFinal, { event_id: 'tg_1201', reply_id: 'final', state: 'sent', message_id: 901 });
+  assert.deepEqual(f.replies, [
+    { chat: family.chatId, message: 1201, text: 'Сейчас посмотрю', threadId: 71 },
+    { chat: family.chatId, message: 1201, text: 'Итог', threadId: 71 },
+  ]);
+  assert.equal(f.deliveries.length, 1);
+
+  f.advance(1000);
+  await f.telegram(familyUpdate(f, 1202));
+  const read = await f.rpc('tools/call', { name: 'get_message', arguments: { event_id: 'tg_1202' } });
+  assert.deepEqual(read.result.structuredContent.history[0].response, {
+    message_id: 901, reply_to_message_id: 1201, text: 'Итог',
+  });
+  assert.doesNotMatch(JSON.stringify(read), /Сейчас посмотрю/);
+  const stored = await f.store.get<Message>('event:tg_1201');
+  assert.equal(stored?.replies?.find(reply => reply.id === 'progress-1')?.text, undefined);
+  assert.equal(stored?.replies?.find(reply => reply.id === 'final')?.text, 'Итог');
+});
+
+test('an unknown explicit reply is not resent and leaves other keys available', async () => {
+  const f = await fixture();
+  assert.ok((await f.subscribe()).result.id);
+  await f.telegram();
+  const original = f.deps.sendTelegram;
+  const attempts: string[] = [];
+  f.deps.sendTelegram = async (...args) => {
+    attempts.push(args[2]);
+    if (args[2] === 'проверю') throw new Error('Telegram response lost');
+    return original(...args);
+  };
+  const call = (reply_id: unknown, text = 'итог') => f.rpc('tools/call', {
+    name: 'send_reply', arguments: { event_id: 'tg_42', reply_id, text },
+  });
+  for (const id of ['', null, 'spaces here', 'a'.repeat(65), 'future\n', '../route']) {
+    assert.equal((await call(id)).error.code, -32602);
+  }
+  assert.equal((await call('progress-1', 'проверю')).result.structuredContent.state, 'unknown');
+  assert.equal((await call('final')).result.structuredContent.state, 'sent');
+  assert.equal((await call('progress-1', 'проверю')).result.structuredContent.state, 'unknown');
+  assert.equal((await call('progress-1', 'не проверю')).error.code, -32602);
+  for (const id of ['progress-2', 'progress-3']) {
+    assert.equal((await call(id, id)).result.structuredContent.state, 'sent');
+  }
+  assert.equal((await call('progress-4')).error.code, -32602);
+  assert.deepEqual(attempts, ['проверю', 'итог', 'progress-2', 'progress-3']);
+});
+
+test('preexisting unkeyed reply keeps its receipt and conflict behavior after a keyed send', async () => {
+  const f = await fixture();
+  assert.ok((await f.subscribe()).result.id);
+  await f.telegram();
+  await f.store.change<Message, void>('event:tg_42', current => ({
+    value: { ...current!, reply: { state: 'sent', hash: hash('старый ответ'), startedAt: f.deps.now(), messageId: 765 } },
+    result: undefined,
+  }));
+  const call = (text: string, reply_id?: string) => f.rpc('tools/call', {
+    name: 'send_reply', arguments: { event_id: 'tg_42', text, reply_id },
+  });
+  const original = { event_id: 'tg_42', state: 'sent', message_id: 765 };
+  assert.deepEqual((await call('старый ответ')).result.structuredContent, original);
+  assert.equal((await call('другой текст')).error.code, -32602);
+  assert.equal((await call('дополнение', 'final')).result.structuredContent.state, 'sent');
+  assert.deepEqual((await call('старый ответ')).result.structuredContent, original);
+  assert.equal(f.replies.length, 1);
+});
+
+test('expired events reject new and repeated reply IDs while awaiting physical TTL', async () => {
+  const f = await fixture();
+  const initial = f.update();
+  assert.ok((await f.subscribe()).result.id);
+  await f.telegram(initial);
+  const call = (reply_id: string) => f.rpc('tools/call', {
+    name: 'send_reply', arguments: { event_id: 'tg_42', reply_id, text: 'test' },
+  });
+  assert.equal((await call('progress')).result.structuredContent.state, 'sent');
+  f.advance(86_400_000);
+  await f.store.change<Subscription, void>('subscription', current => ({
+    value: { ...current!, expiresAt: f.deps.now() + 60_000 }, result: undefined,
+  }));
+  assert.equal((await call('progress')).error.code, -32602);
+  assert.equal((await call('final')).error.code, -32602);
+  assert.equal((await f.store.get<Message>('event:tg_42'))?.replies?.length, 1);
+  // Simulate Firestore eventually collecting the event, then replay the old Telegram update.
+  f.store.values.delete('event:tg_42');
+  await f.telegram(initial);
+  assert.equal(await f.store.get('event:tg_42'), undefined);
+  assert.equal(f.replies.length, 1);
   assert.equal(f.deliveries.length, 1);
 });
