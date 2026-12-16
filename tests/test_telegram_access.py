@@ -67,6 +67,14 @@ class TelegramAccessCommandsTest(unittest.TestCase):
         setup.install(self.call, 123, "ru")
         self.assertEqual(self.mutations(), [])
 
+    def test_cli_uses_the_admin_user_id_as_the_menu_scope(self):
+        argv = ["configure-telegram-access.py", "--admin-user-id", "123"]
+        with patch.object(setup.sys, "argv", argv), patch.object(setup.getpass, "getpass", return_value="42:fake-token"), patch("builtins.print"):
+            self.assertEqual(setup.main(), 0)
+        self.assertEqual(self.calls[0], ("getChat", {"chat_id": 123}))
+        self.assertEqual(self.mutations()[0][1]["scope"], self.scope)
+        self.assertEqual(self.mutations()[-1][1]["chat_id"], 123)
+
     def test_copies_inherited_commands_with_no_owner_commands(self):
         self.scoped = []
         setup.install(self.call, 123)

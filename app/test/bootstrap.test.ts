@@ -40,9 +40,12 @@ test('function starts with Cloud Run defaults or explicit settings and logs safe
     app.all(/.*/, bridge);
     const server = app.listen(0, '127.0.0.1', () => console.log(server.address().port));
   `;
-  for (const { publicUrl, reason, mode, issuer } of [
+  for (const { publicUrl, reason, mode, issuer, adminError = false, adminId = '123' } of [
     { reason: 'missing' },
     { publicUrl: 'http://example.test/credential-marker', reason: 'invalid' },
+    { publicUrl: 'https://bridge.example.test', reason: 'missing', adminError: true, adminId: '' },
+    { publicUrl: 'https://bridge.example.test', reason: 'invalid', adminError: true, adminId: '-123' },
+    { publicUrl: 'https://bridge.example.test', reason: 'invalid', adminError: true, adminId: '4503599627370496' },
     { publicUrl: 'https://bridge.example.test', issuer: 'https://bridge.example.test', mode: 'overrides' },
     { issuer: 'https://telegram-dot-bridge-123456789012.us-central1.run.app', mode: 'defaults' },
   ]) {
@@ -51,8 +54,8 @@ test('function starts with Cloud Run defaults or explicit settings and logs safe
       PUBLIC_URL: publicUrl,
       K_SERVICE: mode ? 'telegram-dot-bridge' : undefined,
       TEST_RUNTIME_MODE: mode,
-      ALLOWED_TELEGRAM_USER_ID: '123',
-      ALLOWED_TELEGRAM_CHAT_ID: '123',
+      TELEGRAM_ADMIN_USER_ID: adminId,
+      ALLOWED_TELEGRAM_USER_ID: '123', ALLOWED_TELEGRAM_CHAT_ID: '123',
       TELEGRAM_WEBHOOK_SECRET: 'test-secret-placeholder-1234567890',
       TELEGRAM_BOT_TOKEN: '123:test-token',
       ALLOWED_IDENTITY_UID: 'test-user',
@@ -82,7 +85,13 @@ test('function starts with Cloud Run defaults or explicit settings and logs safe
       const health = await fetch(origin + '/health');
       assert.equal(health.status, 200);
       assert.deepEqual(await health.json(), { ok: true });
-      const discovery = await fetch(origin + '/.well-known/oauth-authorization-server');
+      const discovery = adminError
+        ? await fetch(origin + '/telegram/webhook', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-telegram-bot-api-secret-token': env.TELEGRAM_WEBHOOK_SECRET! },
+          body: JSON.stringify({ update_id: 1, message: { text: '/access' } }),
+        })
+        : await fetch(origin + '/.well-known/oauth-authorization-server');
       if (reason) {
         assert.equal(discovery.status, 503);
         assert.equal(await discovery.text(), 'Service Unavailable');
@@ -96,7 +105,7 @@ test('function starts with Cloud Run defaults or explicit settings and logs safe
     }
     if (reason) {
       assert.deepEqual(JSON.parse(logs), {
-        code: 'BRIDGE_CONFIGURATION_UNAVAILABLE', setting: 'PUBLIC_URL', reason,
+        code: 'BRIDGE_CONFIGURATION_UNAVAILABLE', setting: adminError ? 'TELEGRAM_ADMIN_USER_ID' : 'PUBLIC_URL', reason,
       });
     } else {
       assert.doesNotMatch(logs, /BRIDGE_CONFIGURATION_UNAVAILABLE/);

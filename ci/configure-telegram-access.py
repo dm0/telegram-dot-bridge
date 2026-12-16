@@ -84,12 +84,12 @@ def install(call, chat_id, language_code=None, replace_web_app=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--chat-id", required=True, type=int, help="ALLOWED_TELEGRAM_CHAT_ID")
+    parser.add_argument("--admin-user-id", required=True, type=int, help="TELEGRAM_ADMIN_USER_ID")
     parser.add_argument("--language-code", help="Необязательный двухбуквенный код языка Telegram")
     parser.add_argument("--replace-web-app-menu", action="store_true", help="Заменить кнопку веб-приложения только в этой личке")
     args = parser.parse_args()
-    if not 0 < args.chat_id < 2 ** 52:
-        parser.error("--chat-id должен быть положительным ID лички")
+    if not 0 < args.admin_user_id < 2 ** 52:
+        parser.error("--admin-user-id должен быть положительным ID пользователя")
     if args.language_code is not None and not re.fullmatch(r"[a-z]{2}", args.language_code):
         parser.error("--language-code должен состоять из двух строчных латинских букв")
     try:
@@ -98,7 +98,7 @@ def main():
             token = getpass.getpass("Токен Telegram-бота: ").strip()
         if not re.fullmatch(r"[1-9][0-9]*:[A-Za-z0-9_-]+", token):
             raise TelegramError("Некорректный формат токена.")
-        install(telegram_api(token), args.chat_id, args.language_code, args.replace_web_app_menu)
+        install(telegram_api(token), args.admin_user_id, args.language_code, args.replace_web_app_menu)
     except getpass.GetPassWarning:
         print("Запустите скрипт из терминала с поддержкой скрытого ввода.", file=sys.stderr)
         return 1

@@ -21,7 +21,7 @@ class TestStore implements Store {
 const CIMD = 'https://chatgpt.com/oauth/client.json';
 const CALLBACK = 'https://chatgpt.com/connector_platform_oauth_redirect';
 const cfg: Config = {
-  telegramBotId: '9000', publicUrl: 'https://bridge.example', allowedUser: '123', allowedChat: '123',
+  telegramBotId: '9000', publicUrl: 'https://bridge.example', adminUserId: '123',
   allowedSubject: 'identity-uid', identityProject: 'bridge-project', identityApiKey: 'test-key',
   telegramSecret: 'test-telegram-secret', callbackHosts: ['callback.example'],
   origins: ['https://chatgpt.com'], oauthClients: [],

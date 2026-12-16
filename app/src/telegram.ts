@@ -2,7 +2,7 @@ import { telegramId } from './family.js';
 import type { Config, Dependencies } from './model.js';
 
 export function telegramTransport(
-  config: Pick<Config, 'allowedChat'>,
+  config: Pick<Config, 'adminUserId'>,
   botToken: string,
   fetchTelegram: typeof fetch = fetch,
 ): Pick<Dependencies, 'isPrivateFamilyChat' | 'privateTopicsEnabled' | 'verifyGroup' | 'getGroupTitle' | 'answerAdminCallback' | 'sendAdmin' | 'sendTelegram' | 'answerGuestProbe' | 'sendGroupProbe'> {
@@ -64,7 +64,7 @@ export function telegramTransport(
     async sendAdmin(messageId, text, threadId, markup) {
       if (await privateTopicsEnabled() !== (threadId !== undefined)) throw new Error('Private chat topic mode changed');
       await request('sendMessage', {
-        chat_id: config.allowedChat, text, message_thread_id: threadId, reply_markup: markup,
+        chat_id: config.adminUserId, text, message_thread_id: threadId, reply_markup: markup,
         reply_parameters: { message_id: messageId, allow_sending_without_reply: false },
       });
     },
@@ -92,7 +92,7 @@ export function telegramTransport(
     async sendTelegram(chatId, messageId, text, threadId) {
       // Group sends are authorized by the stored event and the live registry in the MCP handler.
       const family = /^-[1-9]\d*$/.test(chatId) && Number.isSafeInteger(Number(chatId));
-      if (!family && chatId !== config.allowedChat) throw new Error('Chat not allowed');
+      if (!family && chatId !== config.adminUserId) throw new Error('Chat not allowed');
       if (!family && await privateTopicsEnabled() !== (threadId !== undefined)) throw new Error('Private chat topic mode changed');
       const result = await request('sendMessage', {
         chat_id: chatId, text,

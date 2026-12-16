@@ -27,7 +27,7 @@ class ReleasePipelineTest(unittest.TestCase):
         self.runtime_settings = {
             'GCP_PROJECT_ID': 'test-bridge-123',
             'PUBLIC_URL': 'https://bridge.example',
-            'ALLOWED_TELEGRAM_USER_ID': '123', 'ALLOWED_TELEGRAM_CHAT_ID': '123',
+            'TELEGRAM_ADMIN_USER_ID': '123',
             'ALLOWED_IDENTITY_UID': 'owner', 'IDENTITY_PLATFORM_PROJECT_ID': 'test-bridge-123',
             'CALLBACK_ALLOWED_HOSTS': 'callback.example', 'TASKS_LOCATION': 'europe-west1',
             'TASKS_QUEUE': 'bridge-delivery',

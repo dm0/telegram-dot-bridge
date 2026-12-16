@@ -54,7 +54,7 @@ export interface Dependencies {
   now(): number;
 }
 export interface Config {
-  publicUrl: string; allowedUser: string; allowedChat: string; allowedSubject: string;
+  publicUrl: string; adminUserId: string; allowedSubject: string;
   telegramSecret: string; identityProject: string; identityApiKey: string;
   oauthClients: OAuthClient[];
   callbackHosts: string[]; origins: string[];

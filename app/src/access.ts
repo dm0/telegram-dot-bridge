@@ -59,15 +59,15 @@ export async function handleAccess(update: Record<string, any>, config: Config, 
   if (callback && (!callbackKey || update.message || input?.from?.is_bot !== true ||
       telegramId(input.from.id) !== config.telegramBotId)) return true;
   if (matched?.[0].includes('@') || update.guest_message !== undefined || input?.chat?.type !== 'private' ||
-      telegramId(input.chat.id) !== config.allowedChat || telegramId(sender?.id) !== config.allowedUser ||
+      telegramId(input.chat.id) !== config.adminUserId || telegramId(sender?.id) !== config.adminUserId ||
       sender?.is_bot !== false || input.sender_chat || input.forward_origin || input.is_automatic_forward ||
       input.guest_query_id !== undefined || input.guest_bot_caller_user || input.guest_bot_caller_chat ||
       input.business_connection_id !== undefined || !Number.isSafeInteger(input.message_id) || input.message_id <= 0 ||
       !Number.isSafeInteger(input.date) || input.date * 1000 < deps.now() - DAY || input.date * 1000 > deps.now() + 60_000) return true;
 
-  const topic = privateTopicContext(input, config.allowedChat, `tg_${update.update_id}`, deps.now());
+  const topic = privateTopicContext(input, config.adminUserId, `tg_${update.update_id}`, deps.now());
   if (!topic && (input.is_topic_message !== undefined || input.message_thread_id !== undefined || await deps.privateTopicsEnabled())) return true;
-  const location: OwnerChat = { owner: config.allowedUser, privateChat: config.allowedChat, threadId: topic?.threadId ?? null };
+  const location: OwnerChat = { owner: config.adminUserId, privateChat: config.adminUserId, threadId: topic?.threadId ?? null };
   const reserved = await deps.store.change<{ expiresAt: number }, boolean>(`telegram-admin:${update.update_id}`, existing => ({
     value: existing ? undefined : { expiresAt: deps.now() + 2 * DAY }, result: !existing,
   }));

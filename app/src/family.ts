@@ -54,7 +54,7 @@ export function familyContext(input: Record<string, any>, group: FamilyGroup, ev
         !Number.isSafeInteger(entity.length) || entity.length <= 0 || entity.offset + entity.length > text.length) return false;
     const target = text.slice(entity.offset, entity.offset + entity.length).toLowerCase();
     return (entity.type === 'mention' && target === `@${group.botUsername}`) ||
-      (entity.type === 'bot_command' && entity.offset === 0 && target === `/ask@${group.botUsername}`);
+      (entity.type === 'bot_command' && entity.offset === 0 && [`/ask@${group.botUsername}`, `/connect@${group.botUsername}`].includes(target));
   });
   if (!addressed && !replyToBot) return;
   const routeKey = familyRouteKey(group.chatId, threadId ?? null);

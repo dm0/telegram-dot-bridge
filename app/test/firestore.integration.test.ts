@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import { Firestore } from '@google-cloud/firestore';
 import { FirestoreStore } from '../src/gcp.js';
 import { OAuthStore, digest, type Flow } from '../src/auth/store.js';
+import { observeRoute, recentRoutes, RECENT_ROUTES_KEY, RECENT_ROUTE_TTL } from '../src/recent-routes.js';
 import type { Message } from '../src/model.js';
 
 const emulator = process.env.FIRESTORE_EMULATOR_HOST;
@@ -79,6 +80,34 @@ test('Firestore group and private topic context is scoped and has TTL timestamps
   } finally {
     const docs = await db.collection(collection).get();
     await Promise.all(docs.docs.map(doc => doc.ref.delete()));
+    await db.terminate();
+  }
+});
+
+test('recent routes retain the newest observation across Firestore transactions and set deleteAfter', { skip: !emulator, timeout: 60_000 }, async () => {
+  assert.match(emulator!, /^(127\.0\.0\.1|localhost):[0-9]+$/);
+  const db = new Firestore({ projectId: 'demo-telegram-dot-bridge' });
+  const collection = 'recent_routes_test_' + randomUUID().replaceAll('-', '');
+  const store = new FirestoreStore(db, collection);
+  const doc = db.collection(collection).doc(RECENT_ROUTES_KEY);
+  const owner = { owner: 'owner', userId: '123', botId: '456' };
+  const now = Date.now();
+  const route = {
+    chatId: '123', routeKey: 'private:123:71', threadId: 71, chatType: 'private' as const,
+    observedAt: now, sentAt: now, messageId: 42, label: 'Main',
+  };
+  try {
+    await Promise.all([
+      observeRoute(store, owner, route),
+      observeRoute(store, owner, { ...route, messageId: 41, observedAt: now + 500, label: 'Older' }),
+    ]);
+    const snapshot = await doc.get();
+    assert.equal(snapshot.data()!.deleteAfter.toMillis(), now + RECENT_ROUTE_TTL);
+    assert.deepEqual(await recentRoutes(store, owner, now + 500), [route]);
+    assert.deepEqual(await recentRoutes(store, owner, now + RECENT_ROUTE_TTL), []);
+    assert.deepEqual(await recentRoutes(store, { ...owner, owner: 'different' }, now + 500), []);
+  } finally {
+    await doc.delete();
     await db.terminate();
   }
 });

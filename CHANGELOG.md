@@ -7,6 +7,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- Discover recent unsubscribed Telegram routes through the owner-only `list_unsubscribed_routes` tool and the optional `/connect` label.
+
+### Changed
+
+- Configure the Telegram owner with `TELEGRAM_ADMIN_USER_ID` and use the same ID for the owner’s private chat. Replace both former Telegram allowlist variables during rollout.
+
 ## [0.6.0] - 2026-12-16
 
 ### Added

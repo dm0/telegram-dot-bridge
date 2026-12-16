@@ -6,7 +6,7 @@ import sys
 from urllib.parse import urlparse
 
 ALLOWED = {
-    'GCP_PROJECT_ID', 'PUBLIC_URL', 'ALLOWED_TELEGRAM_USER_ID', 'ALLOWED_TELEGRAM_CHAT_ID',
+    'GCP_PROJECT_ID', 'PUBLIC_URL', 'TELEGRAM_ADMIN_USER_ID',
     'ALLOWED_IDENTITY_UID', 'IDENTITY_PLATFORM_PROJECT_ID', 'CALLBACK_ALLOWED_HOSTS',
     'TASKS_LOCATION', 'TASKS_QUEUE', 'TASK_CALLER_SERVICE_ACCOUNT',
     'FIRESTORE_DATABASE', 'STATE_COLLECTION', 'MCP_ALLOWED_ORIGINS', 'MCP_OAUTH_CLIENTS',
@@ -45,9 +45,9 @@ def validate(value, project, region):
                 target = urlparse(uri)
                 if target.scheme != 'https' or not target.hostname or target.username or target.password or '#' in uri:
                     raise ValueError('Invalid redirect URI')
-    for key in ['ALLOWED_TELEGRAM_USER_ID', 'ALLOWED_TELEGRAM_CHAT_ID']:
-        if key in value and not re.fullmatch(r'[1-9][0-9]*', value[key]):
-            raise ValueError('Telegram IDs must be positive decimal strings')
+    admin_id = value.get('TELEGRAM_ADMIN_USER_ID')
+    if admin_id is not None and (not re.fullmatch(r'[1-9][0-9]{0,15}', admin_id) or int(admin_id) >= 2 ** 52):
+        raise ValueError('Telegram administrator ID must be a positive decimal string below 2^52')
     if 'TASK_CALLER_SERVICE_ACCOUNT' in value and not value['TASK_CALLER_SERVICE_ACCOUNT'].endswith('@' + project + '.iam.gserviceaccount.com'):
         raise ValueError('Task caller must be in the deployment project')
     callback_hosts = value.get('CALLBACK_ALLOWED_HOSTS')

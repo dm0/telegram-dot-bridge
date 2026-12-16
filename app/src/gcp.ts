@@ -8,6 +8,7 @@ import { googleIdentity } from './auth/google.js';
 import { oauthServer } from './auth/server.js';
 import { registeredClients } from './auth/clients.js';
 import { FAMILY_RETENTION } from './family.js';
+import { RECENT_ROUTES_KEY } from './recent-routes.js';
 import { telegramTransport } from './telegram.js';
 import type { Config, Dependencies, Message, Store } from './model.js';
 
@@ -87,13 +88,13 @@ export async function readConfig(): Promise<RuntimeConfig> {
     origin = `https://${hostname}.${region}.run.app`;
   }
   const publicUrl = publicOrigin(origin);
-  const allowedUser = required('ALLOWED_TELEGRAM_USER_ID');
-  const allowedChat = required('ALLOWED_TELEGRAM_CHAT_ID');
+  const adminUserId = required('TELEGRAM_ADMIN_USER_ID');
   const telegramSecret = required('TELEGRAM_WEBHOOK_SECRET');
   const callbackAllowlist = process.env.CALLBACK_ALLOWED_HOSTS?.trim();
   const callbackHosts = callbackAllowlist ? callbackAllowlist.split(',').map(host => host.trim()) : [];
-  if (!/^[1-9][0-9]*$/.test(allowedUser)) throw new RuntimeConfigurationError('ALLOWED_TELEGRAM_USER_ID', 'invalid');
-  if (!/^[1-9][0-9]*$/.test(allowedChat)) throw new RuntimeConfigurationError('ALLOWED_TELEGRAM_CHAT_ID', 'invalid');
+  if (!/^[1-9][0-9]{0,15}$/.test(adminUserId) || Number(adminUserId) >= 2 ** 52) {
+    throw new RuntimeConfigurationError('TELEGRAM_ADMIN_USER_ID', 'invalid');
+  }
   if (!/^[A-Za-z0-9_-]{32,256}$/.test(telegramSecret)) throw new RuntimeConfigurationError('TELEGRAM_WEBHOOK_SECRET', 'invalid');
   if (callbackHosts.some(host => !/^[a-z0-9.-]+$/.test(host) || !host.includes('.') || host.includes('..'))) {
     throw new RuntimeConfigurationError('CALLBACK_ALLOWED_HOSTS', 'invalid');
@@ -121,7 +122,7 @@ export async function readConfig(): Promise<RuntimeConfig> {
     configured('TASKS_LOCATION') ?? cloudRunRegion('TASKS_LOCATION'),
   ]);
   return {
-    publicUrl, allowedUser, allowedChat, telegramSecret, callbackHosts,
+    publicUrl, adminUserId, telegramSecret, callbackHosts,
     allowedSubject, identityApiKey, botToken, collection, project, region, telegramBotId: botToken.split(':')[0]!,
     guestDiagnostics,
     identityProject: configured('IDENTITY_PLATFORM_PROJECT_ID') ?? project,
@@ -151,7 +152,7 @@ export class FirestoreStore implements Store {
       const { value, result } = fn(snapshot.exists ? snapshot.data() as T : undefined);
       if (value !== undefined) {
         const data = JSON.parse(JSON.stringify(value));
-        if (key.startsWith('oauth:') || key.startsWith('telegram-probe:') || key.startsWith('telegram-admin:') || key.startsWith('telegram-menu:')) data.deleteAfter = new Date(data.expiresAt);
+        if (key.startsWith('oauth:') || key.startsWith('telegram-probe:') || key.startsWith('telegram-admin:') || key.startsWith('telegram-menu:') || key === RECENT_ROUTES_KEY) data.deleteAfter = new Date(data.expiresAt);
         if (key.startsWith('event:') && data.family) data.deleteAfter = new Date(Math.max(data.createdAt, Date.parse(data.timestamp)) + FAMILY_RETENTION);
         transaction.set(reference, data);
       }

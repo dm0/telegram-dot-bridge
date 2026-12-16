@@ -7,7 +7,7 @@ test('Telegram API confirms family chat privacy and targets the original chat, t
   let activeUsernames = ['public_group'];
   let requests = 0;
   const dependencies = telegramTransport({
-    allowedChat: '123',
+    adminUserId: '123',
   }, '9000:test-token', async (url, options) => {
     requests++;
     url = String(url);
@@ -40,7 +40,7 @@ test('Telegram API confirms family chat privacy and targets the original chat, t
 test('diagnostic replies use the guest query or the original regular topic with fixed text', async () => {
   const chatId = '-1001234';
   const calls: { method: string; body: unknown }[] = [];
-  const telegram = telegramTransport({ allowedChat: '123' }, '9000:test-token', async (input, init) => {
+  const telegram = telegramTransport({ adminUserId: '123' }, '9000:test-token', async (input, init) => {
     const method = new URL(String(input)).pathname.split('/').at(-1)!;
     calls.push({ method, body: JSON.parse(init?.body as string) });
     return Response.json({ ok: true, result: { id: Number(chatId), type: 'supergroup', is_forum: true } });
@@ -62,7 +62,7 @@ test('diagnostic replies use the guest query or the original regular topic with 
 test('Telegram private topic replies have an explicit topic and require the original message', async () => {
   let topics: boolean | undefined = true;
   const sent: unknown[] = [];
-  const telegram = telegramTransport({ allowedChat: '123' }, '9000:test-token', async (url, init) => {
+  const telegram = telegramTransport({ adminUserId: '123' }, '9000:test-token', async (url, init) => {
     if (String(url).endsWith('/getMe')) {
       return Response.json({ ok: true, result: { id: 9000, is_bot: true, has_topics_enabled: topics } });
     }
@@ -92,7 +92,7 @@ test('enrollment checks the exact closed chat and the bot membership with Telegr
   let status = 'left';
   let returnedChat = chatId;
   const methods: string[] = [];
-  const telegram = telegramTransport({ allowedChat: '123' }, '9000:test-token', async (url, init) => {
+  const telegram = telegramTransport({ adminUserId: '123' }, '9000:test-token', async (url, init) => {
     const method = String(url).split('/').at(-1)!;
     methods.push(method);
     const body = JSON.parse(init?.body as string);
@@ -121,7 +121,7 @@ test('enrollment checks the exact closed chat and the bot membership with Telegr
 
 test('inline admin responses acknowledge the callback and send the keyboard in the original topic', async () => {
   const calls: { method: string; body: Record<string, unknown> }[] = [];
-  const telegram = telegramTransport({ allowedChat: '123' }, '9000:test-token', async (url, init) => {
+  const telegram = telegramTransport({ adminUserId: '123' }, '9000:test-token', async (url, init) => {
     const method = String(url).split('/').at(-1)!;
     calls.push({ method, body: JSON.parse(init?.body as string) });
     return Response.json({ ok: true, result: method === 'getMe'

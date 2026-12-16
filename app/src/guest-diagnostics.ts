@@ -24,7 +24,7 @@ export function observeGuestTest(update: Record<string, any>, config: Config, no
       message.guest_bot_caller_user !== undefined || message.guest_bot_caller_chat !== undefined ||
       message.forward_origin !== undefined)) return false;
   if (message.from?.is_bot !== false || message.sender_chat !== undefined ||
-      telegramId(message.from.id) !== config.allowedUser || message.business_connection_id !== undefined) return guest ? false : {};
+      telegramId(message.from.id) !== config.adminUserId || message.business_connection_id !== undefined) return guest ? false : {};
 
   const chatId = telegramId(message.chat?.id);
   const threadId = message.message_thread_id;
