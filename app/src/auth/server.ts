@@ -2,7 +2,7 @@ import express from 'express';
 import { parse as parseCookie } from 'cookie';
 import { equal } from '../security.js';
 import type { Config, Principal, Store, Subscription } from '../model.js';
-import type { Identity } from './google.js';
+import { GoogleSignInError, type Identity } from './google.js';
 import { clientResolver } from './clients.js';
 import { digest, LOGIN_LIFETIME, OAuthStore, type Authorization, type Flow } from './store.js';
 
@@ -89,16 +89,27 @@ export function oauthServer(config: Config, dependencies: { store: Store; now():
       router.get('/oauth/google/callback', async (req, res) => {
         const flow = await store.takeLogin(cookie(req), req.query.state);
         if (!flow) { res.status(400).send('Sign-in expired. Start again from ChatGPT.'); return; }
-        const reject = () => { res.clearCookie(COOKIE, cookieOptions); redirect(res, flow.flow.authorization, { error: 'access_denied' }); };
+        const reject = (reason: string, upstreamStatus?: number, upstreamCode?: string) => {
+          console.warn(JSON.stringify({ code: 'BRIDGE_GOOGLE_CALLBACK_REJECTED', reason, upstreamStatus, upstreamCode }));
+          res.clearCookie(COOKIE, cookieOptions);
+          redirect(res, flow.flow.authorization, { error: 'access_denied' });
+        };
+        let failure = 'client_lookup_failed';
         try {
           const client = await clients(flow.flow.authorization.clientId);
-          if (!client?.redirectUris.includes(flow.flow.authorization.redirectUri) || req.query.error !== undefined ||
-              typeof req.query.code !== 'string' || !req.query.code) { reject(); return; }
+          if (!client?.redirectUris.includes(flow.flow.authorization.redirectUri)) { reject('client_redirect_mismatch'); return; }
+          if (req.query.error !== undefined) { reject('google_returned_error'); return; }
+          if (typeof req.query.code !== 'string' || !req.query.code) { reject('google_code_missing'); return; }
+          failure = 'identity_check_failed';
           const identityResult = await identity.complete(req.originalUrl.slice(req.originalUrl.indexOf('?')), flow.sessionId);
-          if (identityResult.uid !== config.allowedSubject) { reject(); return; }
+          if (identityResult.uid !== config.allowedSubject) { reject('identity_uid_mismatch'); return; }
+          failure = 'consent_write_failed';
           await store.consent(flow.id, identityResult);
           res.redirect(303, `${config.publicUrl}/oauth/consent`);
-        } catch { reject(); }
+        } catch (error) {
+          if (error instanceof GoogleSignInError) reject(error.reason, error.upstreamStatus, error.upstreamCode);
+          else reject(failure);
+        }
       });
       router.get('/oauth/consent', async (req, res) => {
         const read = await store.browser(cookie(req), 'consent');

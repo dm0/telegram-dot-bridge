@@ -145,7 +145,8 @@ test('authorization rejects bad client, redirect, resource, scope and missing PK
   }
 });
 
-test('Google callback requires cookie and state, is one use, and enforces the allowed UID', async () => {
+test('Google callback requires cookie and state, is one use, and enforces the allowed UID', async t => {
+  const warning = t.mock.method(console, 'warn', () => undefined);
   const f = await fixture();
   assert.equal((await f.get('/oauth/google/callback?state=wrong&code=google-code')).status, 400);
   const flow = await f.consent();
@@ -155,6 +156,9 @@ test('Google callback requires cookie and state, is one use, and enforces the al
   const state = new URL(login.headers.get('location')!).searchParams.get('state')!;
   const denied = await f.get(`/oauth/google/callback?state=${state}&code=google-code`, { Cookie: login.headers.get('set-cookie')!.split(';')[0]! });
   assert.equal(new URL(denied.headers.get('location')!).searchParams.get('error'), 'access_denied');
+  assert.deepEqual(warning.mock.calls.map(call => call.arguments), [[JSON.stringify({
+    code: 'BRIDGE_GOOGLE_CALLBACK_REJECTED', reason: 'identity_uid_mismatch',
+  })]]);
 });
 
 test('consent requires CSRF and same origin; denial returns no code', async () => {
@@ -246,6 +250,17 @@ test('Identity Toolkit adapter verifies project token signature/revocation/provi
   for (const value of [{ ...claims, uid: 'other' }, { ...claims, email_verified: false }, { ...claims, firebase: { sign_in_provider: 'password' } }, { ...claims, firebase: { sign_in_provider: 'google.com', tenant: 'other' } }]) {
     claims = value; await assert.rejects(identity.complete('?code=test', 'session'));
   }
+  const rejected = googleIdentity(cfg, admin, async () => Response.json({
+    error: { message: 'INVALID_IDP_RESPONSE : sensitive upstream detail' },
+  }, { status: 400 }));
+  await assert.rejects(rejected.complete('?code=test', 'session'), {
+    message: 'identity_toolkit_rejected', upstreamCode: 'INVALID_IDP_RESPONSE', upstreamStatus: 400,
+  });
+  const denied = googleIdentity(cfg, {
+    ...admin,
+    async verifyIdToken() { throw Object.assign(new Error('sensitive SDK detail'), { code: 'auth/insufficient-permission' }); },
+  }, fakeFetch);
+  await assert.rejects(denied.complete('?code=test', 'session'), { message: 'identity_permission_denied' });
 });
 
 test('CIMD is size-bounded, redirect-free and restricted to the known document', async () => {
