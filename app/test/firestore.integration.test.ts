@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import { Firestore } from '@google-cloud/firestore';
 import { FirestoreStore } from '../src/gcp.js';
 import { OAuthStore, digest, type Flow } from '../src/auth/store.js';
+import type { Message } from '../src/model.js';
 
 const emulator = process.env.FIRESTORE_EMULATOR_HOST;
 test('real Firestore transactions consume code and rotate refresh exactly once across store instances', { skip: !emulator, timeout: 60_000 }, async () => {
@@ -48,5 +49,32 @@ test('real Firestore transactions consume code and rotate refresh exactly once a
     const docs = await db.collection(collection).get();
     await Promise.all(docs.docs.map(doc => doc.ref.delete()));
     await Promise.all([db.terminate(), secondDb.terminate()]);
+  }
+});
+
+test('Firestore family context is ordered within a topic and stores an expiry timestamp', { skip: !emulator, timeout: 60_000 }, async () => {
+  assert.match(emulator!, /^(127\.0\.0\.1|localhost):[0-9]+$/);
+  const db = new Firestore({ projectId: 'demo-telegram-dot-bridge' });
+  const collection = 'family_test_' + randomUUID().replaceAll('-', '');
+  const store = new FirestoreStore(db, collection);
+  const now = Date.now();
+  try {
+    for (const [id, timeline] of [['1', 'a:001'], ['2', 'a:002'], ['3', 'b:003'], ['4', 'a:004']] as const) {
+      const eventId = `tg_${id}`;
+      const message: Message = {
+        eventId, updateId: Number(id), messageId: Number(id), timestamp: new Date(now).toISOString(),
+        chatId: '-1001234', userId: '123', owner: 'owner', text: 'test message',
+        createdAt: now, subscriptionId: 'sub', epoch: 'epoch', delivery: 'pending', attempts: 1,
+        family: { timeline, routeKey: 'regular:-1001234:71', threadId: 71 },
+      };
+      await store.change<Message, void>(`event:${eventId}`, () => ({ value: message, result: undefined }));
+    }
+    assert.deepEqual((await store.familyHistory('a:000', 'a:004', 2)).map(message => message.eventId), ['tg_2', 'tg_1']);
+    const snapshot = await db.collection(collection).doc('event:tg_1').get();
+    assert.equal(snapshot.data()!.deleteAfter.toMillis(), now + 86_400_000);
+  } finally {
+    const docs = await db.collection(collection).get();
+    await Promise.all(docs.docs.map(doc => doc.ref.delete()));
+    await db.terminate();
   }
 });

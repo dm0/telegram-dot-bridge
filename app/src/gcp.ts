@@ -7,7 +7,9 @@ import { callbackTransport, hash } from './security.js';
 import { googleIdentity } from './auth/google.js';
 import { oauthServer } from './auth/server.js';
 import { registeredClients } from './auth/clients.js';
-import type { Config, Dependencies, Store } from './model.js';
+import { FAMILY_RETENTION, familyGroup } from './family.js';
+import { telegramTransport } from './telegram.js';
+import type { Config, Dependencies, Message, Store } from './model.js';
 
 export class RuntimeConfigurationError extends Error {
   constructor(readonly setting: string, readonly reason: 'missing' | 'invalid' | 'metadata_unavailable') {
@@ -100,6 +102,12 @@ export async function readConfig(): Promise<RuntimeConfig> {
   const identityApiKey = required('IDENTITY_PLATFORM_API_KEY');
   const botToken = required('TELEGRAM_BOT_TOKEN');
   if (!/^\d+:[A-Za-z0-9_-]+$/.test(botToken)) throw new RuntimeConfigurationError('TELEGRAM_BOT_TOKEN', 'invalid');
+  const familySetting = configured('TELEGRAM_FAMILY_GROUP');
+  let family: Config['family'];
+  if (familySetting) {
+    try { family = familyGroup(JSON.parse(familySetting), botToken.split(':')[0]!); }
+    catch { throw new RuntimeConfigurationError('TELEGRAM_FAMILY_GROUP', 'invalid'); }
+  }
   const collection = process.env.STATE_COLLECTION ?? 'telegram_dot_bridge';
   if (!/^[a-zA-Z0-9_-]+$/.test(collection)) throw new RuntimeConfigurationError('STATE_COLLECTION', 'invalid');
   const [project, region] = await Promise.all([
@@ -108,7 +116,7 @@ export async function readConfig(): Promise<RuntimeConfig> {
   ]);
   return {
     publicUrl, allowedUser, allowedChat, telegramSecret, callbackHosts,
-    allowedSubject, identityApiKey, botToken, collection, project, region,
+    allowedSubject, identityApiKey, botToken, collection, project, region, family,
     identityProject: configured('IDENTITY_PLATFORM_PROJECT_ID') ?? project,
     queueId: configured('TASKS_QUEUE') ?? 'bridge-delivery',
     taskCaller: configured('TASK_CALLER_SERVICE_ACCOUNT') ?? `bridge-task-caller@${project}.iam.gserviceaccount.com`,
@@ -124,6 +132,11 @@ export class FirestoreStore implements Store {
     const snapshot = await this.db.collection(this.collection).doc(key).get();
     return snapshot.exists ? snapshot.data() as T : undefined;
   }
+  async familyHistory(from: string, before: string, limit: number): Promise<Message[]> {
+    const snapshot = await this.db.collection(this.collection).orderBy('family.timeline', 'desc')
+      .where('family.timeline', '>=', from).where('family.timeline', '<', before).limit(limit).get();
+    return snapshot.docs.map(doc => doc.data() as Message);
+  }
   async change<T, R>(key: string, fn: (value: T | undefined) => { value: T | undefined; result: R }): Promise<R> {
     const reference = this.db.collection(this.collection).doc(key);
     return this.db.runTransaction(async transaction => {
@@ -132,6 +145,7 @@ export class FirestoreStore implements Store {
       if (value !== undefined) {
         const data = JSON.parse(JSON.stringify(value));
         if (key.startsWith('oauth:')) data.deleteAfter = new Date(data.expiresAt);
+        if (key.startsWith('event:') && data.family) data.deleteAfter = new Date(Math.max(data.createdAt, Date.parse(data.timestamp)) + FAMILY_RETENTION);
         transaction.set(reference, data);
       }
       return result;
@@ -150,6 +164,7 @@ export function productionDependencies(config: RuntimeConfig): Dependencies {
   const firebase = getApps().find(app => app.name === 'bridge-identity') ?? initializeApp({ projectId: config.identityProject }, 'bridge-identity');
   const oauth = oauthServer(config, { store: state, now: Date.now, identity: googleIdentity(config, getAuth(firebase)) });
   return {
+    ...telegramTransport(config, botToken),
     store: state,
     authenticate: oauth.authenticate,
     checkSubscription: oauth.checkSubscription,
@@ -176,20 +191,6 @@ export function productionDependencies(config: RuntimeConfig): Dependencies {
       } catch (error) {
         if ((error as { code?: number }).code !== 6) throw error; // ALREADY_EXISTS is an ACK, not a second task.
       }
-    },
-    async sendTelegram(chatId, messageId, text) {
-      if (chatId !== config.allowedChat) throw new Error('Chat not allowed');
-      const response = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10_000),
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ chat_id: chatId, text, reply_parameters: {
-          message_id: messageId, allow_sending_without_reply: true,
-        }, link_preview_options: { is_disabled: true } }),
-      });
-      if (!response.ok) throw new Error('Telegram delivery unconfirmed');
-      const body = await response.json() as { ok?: boolean; result?: { message_id?: number } };
-      if (body.ok !== true || !Number.isSafeInteger(body.result?.message_id)) throw new Error('Telegram delivery unconfirmed');
-      return body.result!.message_id!;
     },
     now: Date.now,
   };

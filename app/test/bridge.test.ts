@@ -16,6 +16,11 @@ class TestStore implements Store {
     if (changed.value !== undefined) this.values.set(key, structuredClone(changed.value));
     return changed.result;
   }
+  async familyHistory(from: string, before: string, limit: number) {
+    return [...this.values.values()].map(value => value as Message)
+      .filter(value => value.family && value.family.timeline >= from && value.family.timeline < before)
+      .sort((a, b) => b.family!.timeline.localeCompare(a.family!.timeline)).slice(0, limit);
+  }
 }
 const config: Config = {
   publicUrl: 'https://bridge.example', allowedUser: '123', allowedChat: '123',
@@ -36,12 +41,12 @@ async function listen(handler: ReturnType<typeof createApp>) {
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 }
 
-async function fixture() {
+async function fixture(appConfig: Config = config) {
   const store = new TestStore();
   const signingKey = `whsec_${randomBytes(32).toString('base64')}`;
   const queue = new Set<string>();
-  const replies: { chat: string; message: number; text: string }[] = [];
-  const deliveries: { body: string; headers: Record<string, string> }[] = [];
+  const replies: { chat: string; message: number; text: string; threadId?: number }[] = [];
+  const deliveries: { url: string; body: string; headers: Record<string, string> }[] = [];
   let autoReply = false;
   let failNext = false;
   let now = Date.now();
@@ -52,8 +57,9 @@ async function fixture() {
     async checkSubscription() { return true; },
     async authenticateTask(token) { if (token !== 'task-token') throw new Error('Bad token'); },
     async enqueue(eventId) { queue.add(eventId); },
-    async sendTelegram(chat, message, text) { replies.push({ chat, message, text }); return 900; },
-    async postCallback(_url, body, headers) {
+    async isPrivateFamilyChat() { return true; },
+    async sendTelegram(chat, message, text, threadId) { replies.push({ chat, message, text, ...(threadId === undefined ? {} : { threadId }) }); return 900; },
+    async postCallback(url, body, headers) {
       // Act as the Dot receiver: reject tampered signatures before processing.
       new Webhook(signingKey).verify(body, headers);
       const event = JSON.parse(body);
@@ -62,7 +68,7 @@ async function fixture() {
         failNext = false;
         return { status: 503, body: '' };
       }
-      deliveries.push({ body, headers });
+      deliveries.push({ url, body, headers });
       if (autoReply) {
         const reply = await rpc('tools/call', { name: 'send_reply', arguments: { event_id: event.eventId, text: `понг ${event.data.text.slice(5)}` } });
         assert.equal(reply.result.structuredContent.state, 'sent');
@@ -71,7 +77,7 @@ async function fixture() {
     },
     now: () => now,
   };
-  base = await listen(createApp(config, deps));
+  base = await listen(createApp(appConfig, deps));
   async function post(path: string, body: unknown, headers: Record<string, string> = {}) {
     return fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
   }
@@ -89,7 +95,7 @@ async function fixture() {
   const telegram = (body: unknown = update(), secret = config.telegramSecret) => post('/telegram/webhook', body, { 'X-Telegram-Bot-Api-Secret-Token': secret });
   const deliver = (id = 'tg_42', token = 'task-token') => post('/tasks/deliver', { event_id: id }, { authorization: `Bearer ${token}` });
   return { deps, store, signingKey, queue, replies, deliveries, post, rpc, subscribe, update, telegram, deliver,
-    async restart() { base = await listen(createApp(config, deps)); },
+    async restart() { base = await listen(createApp(appConfig, deps)); },
     advance(ms: number) { now += ms; }, enableAutoReply() { autoReply = true; },
     failNextDelivery() { failNext = true; },
   };
@@ -128,6 +134,150 @@ test('unauthorized webhook, user, chat, bot, group and stale updates produce no 
   for (const edit of edits) { const update = f.update(); edit(update); assert.equal((await f.telegram(update)).status, 200); }
   assert.equal(f.queue.size, 0);
   assert.equal(f.store.values.size, 1);
+});
+
+const family = { chatId: '-1001234567890123', userIds: ['456', '457'], botId: '9000', botUsername: 'family_test_bot', threadIds: [71, 72] };
+const familyConfig = { ...config, family };
+const routeFor = (thread: number | 'group') => `regular:${family.chatId}:${thread}`;
+const familyUpdate = (f: Awaited<ReturnType<typeof fixture>>, id: number, thread = 71) => ({
+  update_id: id, message: { ...f.update(id).message, message_id: id, text: '@family_test_bot вопрос',
+    chat: { id: Number(family.chatId), type: 'supergroup', is_forum: true }, from: { id: 456, is_bot: false },
+    message_thread_id: thread, is_topic_message: true,
+    entities: [{ type: 'mention', offset: 0, length: '@family_test_bot'.length }] },
+});
+const subscribeFamily = (f: Awaited<ReturnType<typeof fixture>>, thread: number | 'group' = 71, authorization = 'Bearer owner-token') => f.rpc('events/subscribe', {
+  name: 'telegram.message.received', arguments: { chat_id: family.chatId, route_key: routeFor(thread) },
+  delivery: { mode: 'webhook', url: `https://callback.example/family/${thread}`, secret: f.signingKey },
+}, { authorization });
+
+test('family mentions and commands use their own subscription, topic context and reply destination', async () => {
+  const f = await fixture(familyConfig);
+  const list = await f.rpc('events/list');
+  assert.deepEqual(list.result.events[0].inputSchema.properties.chat_id.enum, ['123', family.chatId]);
+  assert.ok((await f.subscribe()).result.id);
+  const authenticate = f.deps.authenticate;
+  f.deps.authenticate = async token => token === 'topic-72-token'
+    ? { ...await authenticate('owner-token'), grantId: 'topic-72-grant' } : authenticate(token);
+  assert.ok((await subscribeFamily(f)).result.id);
+  assert.ok((await subscribeFamily(f, 72, 'Bearer topic-72-token')).result.id);
+  assert.equal((await f.rpc('events/subscribe', {
+    name: 'telegram.message.received', arguments: { chat_id: family.chatId },
+    delivery: { mode: 'webhook', url: 'https://callback.example/family', secret: f.signingKey },
+  })).error.code, -32602);
+  await f.telegram();
+  const first = familyUpdate(f, 43);
+  assert.equal((await f.telegram(first)).status, 200);
+  const reply = () => f.rpc('tools/call', { name: 'send_reply', arguments: { event_id: 'tg_43', text: 'семейный ответ' } });
+  await f.restart();
+  await Promise.all([reply(), reply()]);
+  await f.telegram(first);
+  assert.deepEqual(f.replies, [{ chat: family.chatId, message: 43, text: 'семейный ответ', threadId: 71 }]);
+  f.advance(1);
+  await f.telegram(familyUpdate(f, 44, 72));
+  const followup = familyUpdate(f, 45);
+  Object.assign(followup.message, {
+    text: '/ask@family_test_bot ещё вопрос',
+    from: { id: 457, is_bot: false },
+    entities: [{ type: 'bot_command', offset: 0, length: '/ask@family_test_bot'.length }],
+    reply_to_message: { ...first.message, from: { id: 456, is_bot: false } },
+    quote: { text: 'вопрос' },
+  });
+  await f.telegram(followup);
+  const read = (id: number) => f.rpc('tools/call', { name: 'get_message', arguments: { event_id: `tg_${id}` } });
+  const context = (await read(45)).result.structuredContent;
+  assert.equal(context.thread_id, 71);
+  assert.equal(context.user_id, '457');
+  assert.deepEqual(context.reply_context, { message_id: 43, user_id: '456', text: first.message.text, quote: 'вопрос' });
+  assert.deepEqual(context.history, [{
+    event_id: 'tg_43', message_id: 43, user_id: '456', text: first.message.text,
+    response: { message_id: 900, reply_to_message_id: 43, text: 'семейный ответ' },
+  }]);
+  assert.equal((await read(42)).result.structuredContent.history, undefined);
+  assert.equal((await read(44)).error.code, -32602);
+  const otherTopic = await f.rpc('tools/call', { name: 'get_message', arguments: { event_id: 'tg_44' } }, { authorization: 'Bearer topic-72-token' });
+  assert.deepEqual(otherTopic.result.structuredContent.history, []);
+  assert.equal(otherTopic.result.structuredContent.route_key, routeFor(72));
+  const attemptedTargets: unknown[][] = [];
+  const sendTelegram = f.deps.sendTelegram;
+  f.deps.sendTelegram = async (...target) => {
+    attemptedTargets.push(target);
+    throw new Error('Ambiguous timeout in Telegram');
+  };
+  const replyOtherTopic = () => f.rpc('tools/call', {
+    name: 'send_reply', arguments: { event_id: 'tg_44', text: 'ответ в другой теме' },
+  }, { authorization: 'Bearer topic-72-token' });
+  assert.equal((await replyOtherTopic()).result.structuredContent.state, 'unknown');
+  await f.restart();
+  assert.equal((await replyOtherTopic()).result.structuredContent.state, 'unknown');
+  assert.deepEqual(attemptedTargets, [[family.chatId, 44, 'ответ в другой теме', 72]]);
+  f.deps.sendTelegram = sendTelegram;
+  assert.deepEqual(f.deliveries.map(row => JSON.parse(row.body).data.chat_id), ['123', family.chatId, family.chatId, family.chatId]);
+  assert.deepEqual(f.deliveries.map(row => [row.url, JSON.parse(row.body).data.route_key]), [
+    ['https://callback.example/dot', undefined], ['https://callback.example/family/71', routeFor(71)],
+    ['https://callback.example/family/72', routeFor(72)], ['https://callback.example/family/71', routeFor(71)],
+  ]);
+  assert.deepEqual((await f.rpc('events/unsubscribe', {
+    name: 'telegram.message.received', arguments: { chat_id: family.chatId, route_key: routeFor(71) },
+    delivery: { mode: 'webhook', url: 'https://callback.example/family/71' },
+  })).result, {});
+  await f.telegram(familyUpdate(f, 46));
+  await f.telegram(f.update(47));
+  assert.equal((await read(46)).error.code, -32602);
+  assert.equal((await read(45)).error.code, -32602);
+  assert.equal((await read(47)).result.structuredContent.text, 'пинг marker');
+  await f.telegram(familyUpdate(f, 48, 72));
+  assert.equal(f.deliveries.at(-1)!.url, 'https://callback.example/family/72');
+});
+
+test('family ingestion drops unverified guests, public chats, outsiders, background text and foreign references', async () => {
+  const f = await fixture(familyConfig);
+  assert.ok((await subscribeFamily(f)).result.id);
+  const base = familyUpdate(f, 51);
+  const denied = [
+    { update_id: 51, guest_message: { ...base.message, guest_query_id: 'unbound-query' } },
+    { ...base, message: { ...base.message, guest_query_id: 'not-a-regular-chat' } },
+    { ...base, message: { ...base.message, entities: [], text: 'background text' } },
+    { ...base, message: { ...base.message, from: { id: 444, is_bot: false } } },
+    { ...base, message: { ...base.message, from: { id: 456, is_bot: true } } },
+    { ...base, message: { ...base.message, sender_chat: base.message.chat } },
+    { ...base, message: { ...base.message, chat: { id: -123, type: 'supergroup' } } },
+    { ...base, message: { ...base.message, chat: { ...base.message.chat, username: 'public_family' } } },
+  ];
+  for (const update of denied) assert.equal((await f.telegram(update)).status, 200);
+  f.deps.isPrivateFamilyChat = async () => false;
+  assert.equal((await f.telegram(base)).status, 200);
+  assert.equal(await f.store.get('event:tg_51'), undefined);
+  assert.equal(f.deliveries.length, 0);
+  f.deps.isPrivateFamilyChat = async () => true;
+  const originalBotMessage = { ...base.message, from: { id: 9000, is_bot: true } };
+  const reply = familyUpdate(f, 52);
+  Object.assign(reply.message, { text: 'ответ боту', entities: [], reply_to_message: originalBotMessage });
+  assert.equal((await f.telegram(reply)).status, 200);
+  const outside = familyUpdate(f, 53);
+  Object.assign(outside.message, { reply_to_message: { ...originalBotMessage, message_thread_id: 72 }, quote: { text: 'foreign secret' } });
+  await f.telegram(outside);
+  assert.equal((await f.store.get<Message>('event:tg_52'))?.family?.reference?.user_id, '9000');
+  assert.equal((await f.store.get<Message>('event:tg_53'))?.family?.reference, undefined);
+  assert.equal(f.deliveries.length, 2);
+});
+
+test('General requires a verified forum thread and the plain-group route accepts only a non-forum message', async () => {
+  const forum = await fixture({ ...config, family: { ...family, threadIds: [1] } });
+  assert.ok((await subscribeFamily(forum, 1)).result.id);
+  const general = familyUpdate(forum, 60, 1);
+  const { message_thread_id: _thread, is_topic_message: _topic, ...noThread } = general.message;
+  await forum.telegram({ update_id: 59, message: noThread });
+  await forum.telegram(general);
+  assert.equal(await forum.store.get('event:tg_59'), undefined);
+  assert.equal(JSON.parse(forum.deliveries[0]!.body).data.route_key, routeFor(1));
+
+  const plain = await fixture({ ...config, family: { ...family, threadIds: [null] } });
+  assert.ok((await subscribeFamily(plain, 'group')).result.id);
+  await plain.telegram(general);
+  await plain.telegram({ update_id: 61, message: { ...noThread, chat: { ...noThread.chat, is_forum: false } } });
+  assert.equal(await plain.store.get('event:tg_60'), undefined);
+  assert.equal(JSON.parse(plain.deliveries[0]!.body).data.route_key, routeFor('group'));
+  assert.equal(JSON.parse(plain.deliveries[0]!.body).data.thread_id, null);
 });
 
 test('MCP authentication, origin, methods, notifications and discovery', async () => {

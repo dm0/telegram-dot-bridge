@@ -3,6 +3,7 @@ import express from 'express';
 import packageInfo from '../package.json' with { type: 'json' };
 import { Webhook } from 'standardwebhooks';
 import { callbackUrl, equal, hash } from './security.js';
+import { FAMILY_HISTORY_LIMIT, FAMILY_RETENTION, familyContext, familyHistoryStart, familyRouteKey, telegramId } from './family.js';
 import { Fault, type Config, type Dependencies, type Message, type Principal, type Subscription } from './model.js';
 
 const EVENT = 'telegram.message.received';
@@ -23,7 +24,9 @@ const eventKey = (id: string) => {
 };
 const toolResult = (result: unknown) => ({ content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result });
 const idSchema = { type: 'string', pattern: '^tg_[0-9]+$' };
-const subscriptionId = (owner: string, url: string, chat: string) => `sub_${hash(JSON.stringify([owner, url, EVENT, { chat_id: chat }]))}`;
+const subscriptionId = (owner: string, url: string, chat: string, route?: string) =>
+  `sub_${hash(JSON.stringify([owner, url, EVENT, { chat_id: chat, route_key: route }]))}`;
+const subscriptionKey = (route?: string) => route ? `subscription:${route}` : 'subscription';
 const diagnosticMethods = new Set([
   'initialize', 'notifications/initialized', 'tools/list',
   'events/list', 'events/subscribe', 'events/unsubscribe',
@@ -53,6 +56,18 @@ function logMcpResult(method: string | undefined, fault?: Fault) {
 }
 
 export function createApp(config: Config, deps: Dependencies) {
+  const chatIds = [config.allowedChat, ...(config.family ? [config.family.chatId] : [])];
+  const routes = new Set(config.family?.threadIds.map(thread => familyRouteKey(config.family!.chatId, thread)));
+  function subscriptionRoute(args: Record<string, any>) {
+    exact(args, ['chat_id', 'route_key']);
+    if (args.chat_id === config.allowedChat && args.route_key === undefined) return undefined;
+    if (args.chat_id === config.family?.chatId && routes.has(args.route_key)) return args.route_key as string;
+    throw new Fault(-32602, 'Chat or route not allowed');
+  }
+  const allowsMessage = (message: Message) => message.family
+    ? message.chatId === config.family?.chatId && config.family.userIds.includes(message.userId) &&
+      routes.has(message.family.routeKey) && message.family.routeKey === familyRouteKey(message.chatId, message.family.threadId ?? null)
+    : message.chatId === config.allowedChat && message.userId === config.allowedUser;
   const app = express();
   app.disable('x-powered-by');
   app.use((req, res, next) => {
@@ -90,13 +105,15 @@ export function createApp(config: Config, deps: Dependencies) {
   async function deliverMessage(message: Message, signal?: AbortSignal): Promise<Message['delivery']> {
     let state: Message['delivery'] = 'pending';
     try {
-      const subscription = await deps.store.get<Subscription>('subscription');
-      if (!subscription?.active || subscription.chatId !== message.chatId || message.chatId !== config.allowedChat || message.userId !== config.allowedUser || subscription.owner !== config.allowedSubject || subscription.expiresAt <= deps.now() || subscription.id !== message.subscriptionId || subscription.epoch !== message.epoch || !await deps.checkSubscription(subscription)) {
+      const subscription = await deps.store.get<Subscription>(subscriptionKey(message.family?.routeKey));
+      if (!allowsMessage(message) || !subscription?.active || subscription.chatId !== message.chatId || subscription.routeKey !== message.family?.routeKey || subscription.owner !== config.allowedSubject || subscription.expiresAt <= deps.now() || subscription.id !== message.subscriptionId || subscription.epoch !== message.epoch || !await deps.checkSubscription(subscription) ||
+          (message.family && !await deps.isPrivateFamilyChat?.())) {
         state = 'stopped';
       } else {
         const event = { eventId: message.eventId, name: EVENT, timestamp: message.timestamp, cursor: null, data: {
           event_id: message.eventId, chat_id: message.chatId, user_id: message.userId,
           message_id: message.messageId, text: message.text,
+          ...(message.family ? { route_key: message.family.routeKey, thread_id: message.family.threadId ?? null } : {}),
         } };
         const response = await signedPost(subscription, JSON.stringify(event), message.eventId, signal);
         if (response.status >= 200 && response.status < 300) state = 'delivered';
@@ -114,8 +131,9 @@ export function createApp(config: Config, deps: Dependencies) {
     exact(params, ['name', 'arguments', 'delivery', 'ttlMs', 'cursor', '_meta']);
     if (params.name !== EVENT || (params.cursor !== undefined && params.cursor !== null)) throw new Fault(-32602, 'Unsupported event or cursor');
     const args = object(params.arguments);
-    exact(args, ['chat_id']);
-    if (args.chat_id !== config.allowedChat) throw new Fault(-32602, 'Chat not allowed');
+    const route = subscriptionRoute(args);
+    if (route && !await deps.isPrivateFamilyChat?.()) throw new Fault(-32602, 'Family chat unavailable');
+    const key = subscriptionKey(route);
     const delivery = object(params.delivery);
     exact(delivery, ['mode', 'url', 'secret']);
     if (delivery.mode !== 'webhook' || typeof delivery.url !== 'string' || typeof delivery.secret !== 'string') throw new Fault(-32602, 'Invalid delivery');
@@ -129,11 +147,12 @@ export function createApp(config: Config, deps: Dependencies) {
     const now = deps.now();
     const expiresAt = Math.min(now + Math.min(ttl, DAY), principal.expiresAt);
     if (expiresAt <= now + 1000) throw new Fault(-32602, 'Reauthenticate before subscribing');
-    const id = subscriptionId(principal.sub, delivery.url, args.chat_id);
-    const existing = await deps.store.get<Subscription>('subscription');
+    const id = subscriptionId(principal.sub, delivery.url, args.chat_id, route);
+    const existing = await deps.store.get<Subscription>(key);
     const candidate: Subscription = {
       id, epoch: randomUUID(), owner: principal.sub, chatId: args.chat_id, url: delivery.url, secret: delivery.secret,
       expiresAt, verifiedUntil: now + 300_000, active: true,
+      ...(route ? { routeKey: route } : {}),
       ...(principal.grantId ? { grantId: principal.grantId } : {}),
     };
     // Cache only successful verification, scoped to this principal and exact URL.
@@ -144,7 +163,7 @@ export function createApp(config: Config, deps: Dependencies) {
         if (response.status < 200 || response.status >= 300 || !equal(String(JSON.parse(response.body).challenge), challenge)) throw new Error('Challenge failed');
       } catch { throw new Fault(-32015, 'Callback verification failed', 'challenge_failed'); }
     } else candidate.verifiedUntil = existing.verifiedUntil;
-    await deps.store.change<Subscription, void>('subscription', current => {
+    await deps.store.change<Subscription, void>(key, current => {
       if (current?.active && current.expiresAt > now && current.id !== id) throw new Fault(-32602, 'Unsubscribe the existing Dot before connecting another callback');
       // Avoid overwriting a concurrent refresh/rotation with a stale snapshot.
       if (JSON.stringify(current) !== JSON.stringify(existing)) throw new Fault(-32000, 'Subscription changed; retry');
@@ -163,11 +182,14 @@ export function createApp(config: Config, deps: Dependencies) {
 
   async function accessibleMessage(id: string, principal: Principal) {
     const message = await deps.store.get<Message>(eventKey(id));
-    const subscription = await deps.store.get<Subscription>('subscription');
-    if (!message || message.owner !== principal.sub || message.chatId !== config.allowedChat || message.userId !== config.allowedUser || message.createdAt + DAY < deps.now() ||
+    if (!message || message.owner !== principal.sub || !allowsMessage(message) ||
+        message.createdAt + (message.family ? FAMILY_RETENTION : DAY) <= deps.now()) throw new Fault(-32602, 'Event unavailable');
+    const subscription = await deps.store.get<Subscription>(subscriptionKey(message.family?.routeKey));
+    if (
         !subscription?.active || subscription.owner !== config.allowedSubject || subscription.expiresAt <= deps.now() ||
-        subscription.chatId !== message.chatId || message.subscriptionId !== subscription.id || message.epoch !== subscription.epoch ||
-        (subscription.grantId && subscription.grantId !== principal.grantId) || !await deps.checkSubscription(subscription)) throw new Fault(-32602, 'Event unavailable');
+        subscription.chatId !== message.chatId || subscription.routeKey !== message.family?.routeKey || message.subscriptionId !== subscription.id || message.epoch !== subscription.epoch ||
+        (subscription.grantId && subscription.grantId !== principal.grantId) || !await deps.checkSubscription(subscription) ||
+        (message.family && !await deps.isPrivateFamilyChat?.())) throw new Fault(-32602, 'Event unavailable');
     return message;
   }
 
@@ -179,11 +201,15 @@ export function createApp(config: Config, deps: Dependencies) {
       };
       case 'ping': return {};
       case 'events/list': return { events: [{
-        name: EVENT, description: 'A text message from the single authorized private Telegram chat.', delivery: ['webhook'],
-        inputSchema: { type: 'object', properties: { chat_id: { type: 'string', enum: [config.allowedChat] } }, required: ['chat_id'], additionalProperties: false },
+        name: EVENT, description: config.family ? 'A text message from the selected authorized Telegram chat.' : 'A text message from the single authorized private Telegram chat.', delivery: ['webhook'],
+        inputSchema: { type: 'object', properties: {
+          chat_id: { type: 'string', enum: chatIds },
+          ...(routes.size ? { route_key: { type: 'string', enum: [...routes], description: 'Required for the family group. Select exactly one configured route.' } } : {}),
+        }, required: ['chat_id'], additionalProperties: false },
         payloadSchema: { type: 'object', properties: {
           event_id: idSchema, chat_id: { type: 'string' }, user_id: { type: 'string' },
           message_id: { type: 'integer' }, text: { type: 'string' },
+          ...(routes.size ? { route_key: { type: 'string' }, thread_id: { type: ['integer', 'null'] } } : {}),
         }, required: ['event_id', 'chat_id', 'user_id', 'message_id', 'text'], additionalProperties: false },
       }] };
       case 'events/subscribe': return subscribe(params, principal);
@@ -191,24 +217,26 @@ export function createApp(config: Config, deps: Dependencies) {
         exact(params, ['name', 'arguments', 'delivery', '_meta']);
         const args = object(params.arguments);
         const delivery = object(params.delivery);
-        exact(args, ['chat_id']); exact(delivery, ['mode', 'url']);
-        if (params.name !== EVENT || args.chat_id !== config.allowedChat || delivery.mode !== 'webhook' || typeof delivery.url !== 'string') throw new Fault(-32602, 'Invalid subscription identity');
-        const id = subscriptionId(principal.sub, delivery.url, args.chat_id);
-        const existing = await deps.store.get<Subscription>('subscription');
+        exact(delivery, ['mode', 'url']);
+        if (params.name !== EVENT || delivery.mode !== 'webhook' || typeof delivery.url !== 'string') throw new Fault(-32602, 'Invalid subscription identity');
+        const route = subscriptionRoute(args);
+        const key = subscriptionKey(route);
+        const id = subscriptionId(principal.sub, delivery.url, args.chat_id, route);
+        const existing = await deps.store.get<Subscription>(key);
         if (!existing || existing.id !== id || existing.owner !== principal.sub) return {};
-        await deps.store.change<Subscription, void>('subscription', current => {
+        await deps.store.change<Subscription, void>(key, current => {
           const value = current ?? existing;
           return { value: value.id === id && value.owner === principal.sub ? { ...value, active: false, secret: '', previousSecret: '', rotateUntil: 0 } : value, result: undefined };
         });
         return {};
       }
       case 'tools/list': return { tools: [
-        { name: 'get_message', description: 'Read an authorized Telegram message by its event ID.',
+        { name: 'get_message', description: 'Read an authorized Telegram message and any available context by its event ID.',
           inputSchema: { type: 'object', properties: { event_id: idSchema }, required: ['event_id'], additionalProperties: false },
           annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
           securitySchemes: [{ type: 'oauth2', scopes: ['telegram:reply'] }],
           _meta: { securitySchemes: [{ type: 'oauth2', scopes: ['telegram:reply'] }] } },
-        { name: 'send_reply', description: 'Send one text reply to the private chat bound to a Telegram event. Repeated calls never send a second reply; unknown means delivery could not be confirmed.',
+        { name: 'send_reply', description: 'Send one text reply to the chat and thread bound to a Telegram event. Repeated calls never send a second reply; unknown means delivery could not be confirmed.',
           inputSchema: { type: 'object', properties: { event_id: idSchema, text: { type: 'string', minLength: 1, maxLength: 4096 } }, required: ['event_id', 'text'], additionalProperties: false },
           annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
           securitySchemes: [{ type: 'oauth2', scopes: ['telegram:reply'] }],
@@ -221,7 +249,23 @@ export function createApp(config: Config, deps: Dependencies) {
         const message = await accessibleMessage(args.event_id, principal);
         if (params.name === 'get_message') {
           exact(args, ['event_id']);
-          return toolResult({ event_id: message.eventId, text: message.text, message_id: message.messageId, reply: message.reply?.state ?? 'none' });
+          const original = { event_id: message.eventId, text: message.text, message_id: message.messageId, reply: message.reply?.state ?? 'none' };
+          if (!message.family) return toolResult(original);
+          const now = deps.now();
+          const start = familyHistoryStart(message, now);
+          const previous = await deps.store.familyHistory?.(start, message.family.timeline, FAMILY_HISTORY_LIMIT) ?? [];
+          const history = previous.filter(item => item.family && item.family.timeline >= start &&
+            item.family.timeline < message.family!.timeline && item.family.routeKey === message.family!.routeKey &&
+            item.chatId === message.chatId && item.createdAt + FAMILY_RETENTION > now &&
+            item.subscriptionId === message.subscriptionId && item.epoch === message.epoch && allowsMessage(item))
+            .reverse().map(item => ({
+              event_id: item.eventId, message_id: item.messageId, user_id: item.userId, text: item.text,
+              ...(item.reply?.state === 'sent' && item.reply.startedAt <= message.createdAt ? {
+                response: { message_id: item.reply.messageId, reply_to_message_id: item.messageId, text: item.reply.text },
+              } : {}),
+            }));
+          return toolResult({ ...original, chat_id: message.chatId, route_key: message.family.routeKey, thread_id: message.family.threadId ?? null,
+            user_id: message.userId, reply_context: message.family.reference, history });
         }
         if (params.name !== 'send_reply') throw new Fault(-32602, 'Unknown tool');
         exact(args, ['event_id', 'text']);
@@ -240,8 +284,8 @@ export function createApp(config: Config, deps: Dependencies) {
           // leave sending/unknown, but cannot cause a second sendMessage call.
           let reply: Message['reply'];
           try {
-            const messageId = await deps.sendTelegram(message.chatId, message.messageId, args.text);
-            reply = { state: 'sent', hash: textHash, startedAt: deps.now(), messageId };
+            const messageId = await deps.sendTelegram(message.chatId, message.messageId, args.text, message.family?.threadId);
+            reply = { state: 'sent', hash: textHash, startedAt: deps.now(), messageId, ...(message.family ? { text: args.text } : {}) };
           } catch { reply = { state: 'unknown', hash: textHash, startedAt: deps.now() }; }
           await deps.store.change<Message, void>(eventKey(message.eventId), current => ({ value: { ...current!, reply }, result: undefined }));
         }
@@ -299,24 +343,31 @@ export function createApp(config: Config, deps: Dependencies) {
       const update = object(req.body);
       if (!Number.isSafeInteger(update.update_id) || update.update_id < 0) { res.sendStatus(400); return; }
       const input = update.message;
-      if (!input || input.chat?.type !== 'private' || String(input.chat?.id) !== config.allowedChat ||
-          String(input.from?.id) !== config.allowedUser || input.from?.is_bot !== false ||
+      // Telegram can reuse a regular chat number in the guest namespace.
+      if (update.guest_message !== undefined || !input || input.guest_query_id !== undefined || input.guest_bot_caller_user || input.guest_bot_caller_chat ||
+          input.business_connection_id !== undefined || input.sender_chat || input.from?.is_bot !== false ||
           typeof input.text !== 'string' || input.text.length === 0 || input.text.length > 4096 ||
           !Number.isSafeInteger(input.message_id) || input.message_id <= 0 ||
           !Number.isSafeInteger(input.date) || input.date < 0 ||
           input.date * 1000 < deps.now() - DAY || input.date * 1000 > deps.now() + 60_000) { res.status(200).json({ ok: true }); return; }
-      const subscription = await deps.store.get<Subscription>('subscription');
-      if (!subscription?.active || subscription.chatId !== config.allowedChat || subscription.owner !== config.allowedSubject || subscription.expiresAt <= deps.now() || !await deps.checkSubscription(subscription)) { res.status(200).json({ ok: true }); return; }
+      const chatId = telegramId(input.chat?.id);
+      const userId = telegramId(input.from?.id);
       const eventId = `tg_${update.update_id}`;
+      const family = config.family && !input.forward_origin && !input.is_automatic_forward
+        ? familyContext(input, config.family, eventId, deps.now()) : undefined;
+      const privateMessage = input.chat?.type === 'private' && chatId === config.allowedChat && userId === config.allowedUser;
+      if (!chatId || !userId || (!privateMessage && (!family || !await deps.isPrivateFamilyChat?.()))) { res.status(200).json({ ok: true }); return; }
+      const subscription = await deps.store.get<Subscription>(subscriptionKey(family?.routeKey));
+      if (!subscription?.active || subscription.chatId !== chatId || subscription.routeKey !== family?.routeKey || subscription.owner !== config.allowedSubject || subscription.expiresAt <= deps.now() || !await deps.checkSubscription(subscription)) { res.status(200).json({ ok: true }); return; }
       const leaseToken = randomUUID();
       const message = await deps.store.change<Message, Message>(eventKey(eventId), current => {
         if (current) return { value: undefined, result: current };
         const now = deps.now();
         const value: Message = {
-          eventId, updateId: update.update_id, messageId: input.message_id, chatId: config.allowedChat,
-          userId: config.allowedUser, text: input.text, timestamp: new Date(input.date * 1000).toISOString(),
+          eventId, updateId: update.update_id, messageId: input.message_id, chatId,
+          userId, text: input.text, timestamp: new Date(input.date * 1000).toISOString(),
           createdAt: now, subscriptionId: subscription.id, epoch: subscription.epoch, owner: subscription.owner,
-          delivery: 'pending', attempts: 1, leaseToken, leaseUntil: now + DELIVERY_LEASE,
+          delivery: 'pending', attempts: 1, leaseToken, leaseUntil: now + DELIVERY_LEASE, ...(family ? { family } : {}),
         };
         return { value, result: value };
       });

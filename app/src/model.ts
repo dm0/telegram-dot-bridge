@@ -3,11 +3,19 @@ export interface Subscription {
   id: string; epoch: string; owner: string; chatId: string; url: string; secret: string;
   previousSecret?: string; rotateUntil?: number; expiresAt: number;
   verifiedUntil: number; active: boolean;
-  grantId?: string;
+  grantId?: string; routeKey?: string;
 }
 export interface Reply {
   state: 'sending' | 'sent' | 'unknown'; hash: string; startedAt: number;
-  messageId?: number;
+  messageId?: number; text?: string;
+}
+export interface FamilyGroup {
+  chatId: string; userIds: string[]; botUsername: string; botId: string; threadIds: (number | null)[];
+}
+export interface FamilyContext {
+  timeline: string; routeKey: string;
+  threadId?: number;
+  reference?: { message_id: number; user_id: string; text?: string; quote?: string };
 }
 export interface Message {
   eventId: string; updateId: number; messageId: number; chatId: string;
@@ -15,12 +23,14 @@ export interface Message {
   subscriptionId: string; epoch: string; owner: string;
   delivery: 'pending' | 'delivered' | 'stopped' | 'exhausted';
   attempts: number; leaseUntil?: number; leaseToken?: string; reply?: Reply;
+  family?: FamilyContext;
 }
 export interface Store {
   get<T>(key: string): Promise<T | undefined>;
   // The callback may run multiple times. It must not perform external effects.
   // Returning undefined as value leaves the document unchanged.
   change<T, R>(key: string, fn: (value: T | undefined) => { value: T | undefined; result: R }): Promise<R>;
+  familyHistory?(from: string, before: string, limit: number): Promise<Message[]>;
 }
 export interface CallbackResponse { status: number; body: string }
 export interface Dependencies {
@@ -31,7 +41,8 @@ export interface Dependencies {
   authenticateTask(token: string): Promise<void>;
   postCallback(url: string, body: string, headers: Record<string, string>, signal?: AbortSignal): Promise<CallbackResponse>;
   enqueue(eventId: string): Promise<void>;
-  sendTelegram(chatId: string, messageId: number, text: string): Promise<number>;
+  sendTelegram(chatId: string, messageId: number, text: string, threadId?: number): Promise<number>;
+  isPrivateFamilyChat?(): Promise<boolean>;
   now(): number;
 }
 export interface Config {
@@ -39,6 +50,7 @@ export interface Config {
   telegramSecret: string; identityProject: string; identityApiKey: string;
   oauthClients: OAuthClient[];
   callbackHosts: string[]; origins: string[];
+  family?: FamilyGroup;
 }
 export interface OAuthClient { id: string; name: string; redirectUris: string[] }
 export class Fault extends Error {

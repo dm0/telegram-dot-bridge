@@ -7,6 +7,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- Support one opt-in private family group alongside the owner's private chat, with independent subscriptions for selected topics and topic-scoped context. Regular group replies use the original message and topic.
+- Discard guest updates until their chat identity can be verified independently of the regular chat ID.
+
 ## [0.2.0] - 2026-12-16
 
 ### Changed
