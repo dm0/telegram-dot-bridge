@@ -22,13 +22,9 @@ export interface Store {
   // Returning undefined as value leaves the document unchanged.
   change<T, R>(key: string, fn: (value: T | undefined) => { value: T | undefined; result: R }): Promise<R>;
 }
-export interface Sealer {
-  seal(value: string, context: string): Promise<string>;
-  open(value: string, context: string): Promise<string>;
-}
 export interface CallbackResponse { status: number; body: string }
 export interface Dependencies {
-  store: Store; sealer: Sealer;
+  store: Store;
   authenticate(token: string): Promise<Principal>;
   checkSubscription(subscription: Subscription): Promise<boolean>;
   mountOAuth?(app: import('express').Express): void;

@@ -1,7 +1,7 @@
 import express from 'express';
 import { parse as parseCookie } from 'cookie';
 import { equal } from '../security.js';
-import type { Config, Principal, Sealer, Store, Subscription } from '../model.js';
+import type { Config, Principal, Store, Subscription } from '../model.js';
 import type { Identity } from './google.js';
 import { clientResolver } from './clients.js';
 import { digest, LOGIN_LIFETIME, OAuthStore, type Authorization, type Flow } from './store.js';
@@ -13,9 +13,9 @@ const cookie = (req: express.Request) => parseCookie(req.headers.cookie ?? '')[C
 const pkceVerifier = /^[A-Za-z0-9._~-]{43,128}$/;
 const pkceChallenge = /^[A-Za-z0-9_-]{43}$/;
 
-export function oauthServer(config: Config, dependencies: { store: Store; sealer: Sealer; now(): number; identity: Identity; fetchClient?: typeof fetch }) {
+export function oauthServer(config: Config, dependencies: { store: Store; now(): number; identity: Identity; fetchClient?: typeof fetch }) {
   const { identity } = dependencies;
-  const store = new OAuthStore(dependencies.store, dependencies.sealer, dependencies.now);
+  const store = new OAuthStore(dependencies.store, dependencies.now);
   const clients = clientResolver(config.oauthClients, dependencies.fetchClient);
   const resource = `${config.publicUrl}/mcp`;
   const browserOrigin = new URL(config.publicUrl).origin;

@@ -4,7 +4,6 @@ import { test } from 'node:test';
 import { Firestore } from '@google-cloud/firestore';
 import { FirestoreStore } from '../src/gcp.js';
 import { OAuthStore, digest } from '../src/auth/store.js';
-import type { Sealer } from '../src/model.js';
 
 const emulator = process.env.FIRESTORE_EMULATOR_HOST;
 test('real Firestore transactions consume code and rotate refresh exactly once across store instances', { skip: !emulator, timeout: 60_000 }, async () => {
@@ -14,13 +13,9 @@ test('real Firestore transactions consume code and rotate refresh exactly once a
   const collection = 'oauth_test_' + randomUUID().replaceAll('-', '');
   const db = new Firestore({ projectId });
   const secondDb = new Firestore({ projectId });
-  const sealer: Sealer = {
-    async seal(value, context) { return Buffer.from(context + '\0' + value).toString('base64'); },
-    async open(value, context) { const result = Buffer.from(value, 'base64').toString(); assert.ok(result.startsWith(context + '\0')); return result.slice(context.length + 1); },
-  };
   try {
-    const first = new OAuthStore(new FirestoreStore(db, collection), sealer, Date.now);
-    const second = new OAuthStore(new FirestoreStore(secondDb, collection), sealer, Date.now);
+    const first = new OAuthStore(new FirestoreStore(db, collection), Date.now);
+    const second = new OAuthStore(new FirestoreStore(secondDb, collection), Date.now);
     const verifier = 'x'.repeat(43);
     const binding = { clientId: 'public-client', redirectUri: 'https://chatgpt.com/callback', issuer: 'https://bridge.example', resource: 'https://bridge.example/mcp' };
     const cookie = await first.create({ ...binding, state: 'client-state', scope: 'telegram:reply', challenge: digest(verifier) }, { state: 'google-state', sessionId: 'test-session' });

@@ -44,11 +44,11 @@ export function createApp(config: Config, deps: Dependencies) {
     }));
   }
 
-  async function signedPost(subscription: Subscription, body: string, webhookId: string, secret: string) {
+  async function signedPost(subscription: Subscription, body: string, webhookId: string) {
     const date = new Date(deps.now());
-    const signatures = [new Webhook(secret).sign(webhookId, date, body)];
+    const signatures = [new Webhook(subscription.secret).sign(webhookId, date, body)];
     if (subscription.previousSecret && (subscription.rotateUntil ?? 0) > deps.now()) {
-      signatures.push(new Webhook(await deps.sealer.open(subscription.previousSecret, subscription.id)).sign(webhookId, date, body));
+      signatures.push(new Webhook(subscription.previousSecret).sign(webhookId, date, body));
     }
     return deps.postCallback(subscription.url, body, {
       'content-type': 'application/json', 'webhook-id': webhookId,
@@ -78,9 +78,8 @@ export function createApp(config: Config, deps: Dependencies) {
     if (expiresAt <= now + 1000) throw new Fault(-32602, 'Reauthenticate before subscribing');
     const id = subscriptionId(principal.sub, delivery.url, args.chat_id);
     const existing = await deps.store.get<Subscription>('subscription');
-    const secret = await deps.sealer.seal(delivery.secret, id);
     const candidate: Subscription = {
-      id, epoch: randomUUID(), owner: principal.sub, chatId: args.chat_id, url: delivery.url, secret,
+      id, epoch: randomUUID(), owner: principal.sub, chatId: args.chat_id, url: delivery.url, secret: delivery.secret,
       expiresAt, verifiedUntil: now + 300_000, active: true,
       ...(principal.grantId ? { grantId: principal.grantId } : {}),
     };
@@ -88,17 +87,16 @@ export function createApp(config: Config, deps: Dependencies) {
     if (!(existing?.active && existing.id === id && existing.verifiedUntil > now)) {
       const challenge = randomBytes(32).toString('base64url');
       try {
-        const response = await signedPost(candidate, JSON.stringify({ type: 'verification', challenge }), `verify_${randomUUID()}`, delivery.secret);
+        const response = await signedPost(candidate, JSON.stringify({ type: 'verification', challenge }), `verify_${randomUUID()}`);
         if (response.status < 200 || response.status >= 300 || !equal(String(JSON.parse(response.body).challenge), challenge)) throw new Error('Challenge failed');
       } catch { throw new Fault(-32015, 'Callback verification failed', 'challenge_failed'); }
     } else candidate.verifiedUntil = existing.verifiedUntil;
-    const previousPlain = existing?.id === id && existing.secret ? await deps.sealer.open(existing.secret, id) : undefined;
     await deps.store.change<Subscription, void>('subscription', current => {
       if (current?.active && current.expiresAt > now && current.id !== id) throw new Fault(-32602, 'Unsubscribe the existing Dot before connecting another callback');
       // Avoid overwriting a concurrent refresh/rotation with a stale snapshot.
       if (JSON.stringify(current) !== JSON.stringify(existing)) throw new Fault(-32000, 'Subscription changed; retry');
       if (current?.active && current.id === id) candidate.epoch = current.epoch;
-      if (current?.active && previousPlain && previousPlain !== delivery.secret) {
+      if (current?.active && current.id === id && current.secret !== candidate.secret) {
         candidate.previousSecret = current.secret;
         candidate.rotateUntil = now + 300_000;
       } else if (current?.previousSecret && (current.rotateUntil ?? 0) > now) {
@@ -299,8 +297,7 @@ export function createApp(config: Config, deps: Dependencies) {
             event_id: message.eventId, chat_id: message.chatId, user_id: message.userId,
             message_id: message.messageId, text: message.text,
           } };
-          const secret = await deps.sealer.open(subscription.secret, subscription.id);
-          const response = await signedPost(subscription, JSON.stringify(event), message.eventId, secret);
+          const response = await signedPost(subscription, JSON.stringify(event), message.eventId);
           if (response.status >= 200 && response.status < 300) state = 'delivered';
           else if (response.status !== 408 && response.status !== 429 && response.status < 500) state = 'stopped';
         }

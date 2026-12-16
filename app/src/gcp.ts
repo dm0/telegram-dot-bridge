@@ -1,6 +1,5 @@
 import { Firestore } from '@google-cloud/firestore';
 import { CloudTasksClient } from '@google-cloud/tasks';
-import { KeyManagementServiceClient } from '@google-cloud/kms';
 import { OAuth2Client } from 'google-auth-library';
 import { getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
@@ -63,7 +62,6 @@ interface RuntimeConfig extends Config {
   region: string;
   queueId: string;
   taskCaller: string;
-  kmsKey: string;
   botToken: string;
   collection: string;
   database: string;
@@ -114,7 +112,6 @@ export async function readConfig(): Promise<RuntimeConfig> {
     identityProject: configured('IDENTITY_PLATFORM_PROJECT_ID') ?? project,
     queueId: configured('TASKS_QUEUE') ?? 'bridge-delivery',
     taskCaller: configured('TASK_CALLER_SERVICE_ACCOUNT') ?? `bridge-task-caller@${project}.iam.gserviceaccount.com`,
-    kmsKey: configured('SUBSCRIPTION_KMS_KEY') ?? `projects/${project}/locations/${region}/keyRings/bridge/cryptoKeys/subscriptions`,
     database: process.env.FIRESTORE_DATABASE ?? '(default)',
     oauthClients: oauthClientsFromEnv(),
     origins: (process.env.MCP_ALLOWED_ORIGINS ?? 'https://chatgpt.com').split(','),
@@ -143,30 +140,17 @@ export class FirestoreStore implements Store {
 }
 
 export function productionDependencies(config: RuntimeConfig): Dependencies {
-  const { project, region, queueId, taskCaller, kmsKey, botToken, collection, database } = config;
+  const { project, region, queueId, taskCaller, botToken, collection, database } = config;
   const db = new Firestore({ projectId: project, databaseId: database });
   const tasks = new CloudTasksClient();
-  const kms = new KeyManagementServiceClient();
   const auth = new OAuth2Client();
   const queue = tasks.queuePath(project, region, queueId);
   const state = new FirestoreStore(db, collection);
-  const sealer: Dependencies['sealer'] = {
-    async seal(value, context) {
-      const [response] = await kms.encrypt({ name: kmsKey, plaintext: Buffer.from(value), additionalAuthenticatedData: Buffer.from(context) });
-      if (!response.ciphertext) throw new Error('Encryption failed');
-      return Buffer.from(response.ciphertext as Uint8Array).toString('base64');
-    },
-    async open(value, context) {
-      const [response] = await kms.decrypt({ name: kmsKey, ciphertext: Buffer.from(value, 'base64'), additionalAuthenticatedData: Buffer.from(context) });
-      if (!response.plaintext) throw new Error('Decryption failed');
-      return Buffer.from(response.plaintext as Uint8Array).toString();
-    },
-  };
   if (process.env.FIREBASE_AUTH_EMULATOR_HOST) throw new RuntimeConfigurationError('FIREBASE_AUTH_EMULATOR_HOST', 'invalid');
   const firebase = getApps().find(app => app.name === 'bridge-identity') ?? initializeApp({ projectId: config.identityProject }, 'bridge-identity');
-  const oauth = oauthServer(config, { store: state, sealer, now: Date.now, identity: googleIdentity(config, getAuth(firebase)) });
+  const oauth = oauthServer(config, { store: state, now: Date.now, identity: googleIdentity(config, getAuth(firebase)) });
   return {
-    store: state, sealer,
+    store: state,
     authenticate: oauth.authenticate,
     checkSubscription: oauth.checkSubscription,
     mountOAuth: oauth.mount,

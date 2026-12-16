@@ -32,7 +32,6 @@ class ReleasePipelineTest(unittest.TestCase):
             'CALLBACK_ALLOWED_HOSTS': 'callback.example', 'TASKS_LOCATION': 'europe-west1',
             'TASKS_QUEUE': 'bridge-delivery',
             'TASK_CALLER_SERVICE_ACCOUNT': 'bridge-task-caller@test-bridge-123.iam.gserviceaccount.com',
-            'SUBSCRIPTION_KMS_KEY': 'projects/test-bridge-123/locations/europe-west1/keyRings/bridge/cryptoKeys/subscriptions',
         }
         self.runtime_file = self.workspace / 'deploy/runtime.env.json'
         self.runtime_file.write_text(json.dumps(self.runtime_settings))

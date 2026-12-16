@@ -47,9 +47,6 @@ async function fixture() {
   let base = '';
   const deps: Dependencies = {
     store,
-    // Test-only reversible encoding. Production injects KMS; no plaintext mode exists.
-    sealer: { async seal(value, context) { return Buffer.from(`${context}\0${value}`).toString('base64'); },
-      async open(value, context) { const result = Buffer.from(value, 'base64').toString(); assert.ok(result.startsWith(context + '\0')); return result.slice(context.length + 1); } },
     async authenticate(token) { if (token !== 'owner-token') throw new Error('Bad token'); return { sub: 'owner', expiresAt: now + 3_600_000 }; },
     async checkSubscription() { return true; },
     async authenticateTask(token) { if (token !== 'task-token') throw new Error('Bad token'); },
@@ -86,7 +83,7 @@ async function fixture() {
   } });
   const telegram = (body: unknown = update(), secret = config.telegramSecret) => post('/telegram/webhook', body, { 'X-Telegram-Bot-Api-Secret-Token': secret });
   const deliver = (id = 'tg_42', token = 'task-token') => post('/tasks/deliver', { event_id: id }, { authorization: `Bearer ${token}` });
-  return { deps, store, queue, replies, deliveries, post, rpc, subscribe, update, telegram, deliver,
+  return { deps, store, signingKey, queue, replies, deliveries, post, rpc, subscribe, update, telegram, deliver,
     async restart() { base = await listen(createApp(config, deps)); },
     advance(ms: number) { now += ms; }, enableAutoReply() { autoReply = true; },
   };
@@ -96,7 +93,7 @@ test('HTTP ping → signed MCP event → tool reply; duplicates and restart yiel
   const f = await fixture();
   assert.ok((await f.subscribe()).result.id);
   const persisted = await f.store.get<Subscription>('subscription');
-  assert.ok(persisted?.secret && !persisted.secret.includes('whsec_'));
+  assert.equal(persisted?.secret, f.signingKey);
   f.enableAutoReply();
   assert.equal((await f.telegram()).status, 200);
   assert.deepEqual([...f.queue], ['tg_42']);
@@ -220,7 +217,6 @@ test('reply target cannot be supplied by the caller', async () => {
 test('secret rotation signs with both keys during the overlap window', async () => {
   const f = await fixture(); await f.subscribe();
   const old = (await f.store.get<Subscription>('subscription'))!;
-  const oldSecret = await f.deps.sealer.open(old.secret, old.id);
   const newSecret = `whsec_${randomBytes(32).toString('base64')}`;
   assert.ok((await f.rpc('events/subscribe', {
     name: 'telegram.message.received', arguments: { chat_id: '123' },
@@ -228,17 +224,16 @@ test('secret rotation signs with both keys during the overlap window', async () 
   })).result.id);
   await f.telegram(); await f.deliver();
   const delivered = f.deliveries[0]!;
-  new Webhook(oldSecret).verify(delivered.body, delivered.headers);
+  new Webhook(old.secret).verify(delivered.body, delivered.headers);
   new Webhook(newSecret).verify(delivered.body, delivered.headers);
 });
 
 test('another active callback is rejected and changing allowed owner revokes dispatch', async () => {
   const f = await fixture(); await f.subscribe();
   const old = (await f.store.get<Subscription>('subscription'))!;
-  const secret = await f.deps.sealer.open(old.secret, old.id);
   assert.equal((await f.rpc('events/subscribe', {
     name: 'telegram.message.received', arguments: { chat_id: '123' },
-    delivery: { mode: 'webhook', url: 'https://callback.example/other-dot', secret },
+    delivery: { mode: 'webhook', url: 'https://callback.example/other-dot', secret: old.secret },
   })).error.code, -32602);
   await f.telegram();
   await f.store.change<Subscription, void>('subscription', current => ({ value: { ...current!, owner: 'revoked-owner' }, result: undefined }));

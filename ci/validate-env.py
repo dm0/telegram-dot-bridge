@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 ALLOWED = {
     'GCP_PROJECT_ID', 'PUBLIC_URL', 'ALLOWED_TELEGRAM_USER_ID', 'ALLOWED_TELEGRAM_CHAT_ID',
     'ALLOWED_IDENTITY_UID', 'IDENTITY_PLATFORM_PROJECT_ID', 'CALLBACK_ALLOWED_HOSTS',
-    'TASKS_LOCATION', 'TASKS_QUEUE', 'TASK_CALLER_SERVICE_ACCOUNT', 'SUBSCRIPTION_KMS_KEY',
+    'TASKS_LOCATION', 'TASKS_QUEUE', 'TASK_CALLER_SERVICE_ACCOUNT',
     'FIRESTORE_DATABASE', 'STATE_COLLECTION', 'MCP_ALLOWED_ORIGINS', 'MCP_OAUTH_CLIENTS',
 }
 
@@ -50,8 +50,6 @@ def validate(value, project, region):
             raise ValueError('Telegram IDs must be positive decimal strings')
     if 'TASK_CALLER_SERVICE_ACCOUNT' in value and not value['TASK_CALLER_SERVICE_ACCOUNT'].endswith('@' + project + '.iam.gserviceaccount.com'):
         raise ValueError('Task caller must be in the deployment project')
-    if 'SUBSCRIPTION_KMS_KEY' in value and not value['SUBSCRIPTION_KMS_KEY'].startswith('projects/' + project + '/locations/' + region + '/keyRings/'):
-        raise ValueError('KMS key must be in the deployment project and region')
     callback_hosts = value.get('CALLBACK_ALLOWED_HOSTS')
     for host in callback_hosts.split(',') if callback_hosts is not None else ():
         if not re.fullmatch(r'[a-z0-9.-]+', host.strip()) or '.' not in host or '*' in host:

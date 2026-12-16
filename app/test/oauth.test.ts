@@ -44,8 +44,6 @@ async function fixture() {
   };
   const deps: Dependencies = {
     store, now: () => now,
-    sealer: { async seal(value, context) { return Buffer.from(`${context}\0${value}`).toString('base64'); },
-      async open(value, context) { const result = Buffer.from(value, 'base64').toString(); assert.ok(result.startsWith(context + '\0')); return result.slice(context.length + 1); } },
     async authenticate() { throw new Error('Not installed'); }, async checkSubscription() { return false; },
     async authenticateTask() {}, async enqueue() {},
     async postCallback(_url, body) { const data = JSON.parse(body); if (data.type === 'verification') return { status: 200, body: JSON.stringify({ challenge: data.challenge }) }; deliveries++; return { status: 202, body: '' }; },

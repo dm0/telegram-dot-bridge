@@ -9,7 +9,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
-- Default to the Cloud Run project, region and deterministic URL, and use the documented names for the Cloud Tasks queue, task caller, and Cloud KMS key. Explicit runtime settings override these defaults.
+- Default to the Cloud Run project, region and deterministic URL, and use the documented names for the Cloud Tasks queue and task caller. Explicit runtime settings override these defaults.
+
+### Removed
+
+- Remove application-level Cloud KMS encryption and the KMS runtime dependency. Firestore records written by the old encrypted format are incompatible with this version.
 
 ## [0.1.3] - 2026-12-16
 

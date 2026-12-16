@@ -27,14 +27,13 @@ test('function starts with Cloud Run defaults or explicit settings and logs safe
       const config = await readConfig();
       assert.deepEqual({
         project: config.project, region: config.region, identityProject: config.identityProject,
-        queueId: config.queueId, taskCaller: config.taskCaller, kmsKey: config.kmsKey,
+        queueId: config.queueId, taskCaller: config.taskCaller,
       }, process.env.TEST_RUNTIME_MODE === 'defaults' ? {
         project: 'deployment-project', region: 'us-central1', identityProject: 'deployment-project',
         queueId: 'bridge-delivery', taskCaller: 'bridge-task-caller@deployment-project.iam.gserviceaccount.com',
-        kmsKey: 'projects/deployment-project/locations/us-central1/keyRings/bridge/cryptoKeys/subscriptions',
       } : {
         project: 'test-project', region: 'europe-west1', identityProject: 'test-identity-project',
-        queueId: 'test-queue', taskCaller: 'tasks@test-project.iam.gserviceaccount.com', kmsKey: 'test-key',
+        queueId: 'test-queue', taskCaller: 'tasks@test-project.iam.gserviceaccount.com',
       });
     }
     const app = express();
@@ -63,14 +62,13 @@ test('function starts with Cloud Run defaults or explicit settings and logs safe
       TASKS_LOCATION: 'europe-west1',
       TASKS_QUEUE: 'test-queue',
       TASK_CALLER_SERVICE_ACCOUNT: 'tasks@test-project.iam.gserviceaccount.com',
-      SUBSCRIPTION_KMS_KEY: 'test-key',
       STATE_COLLECTION: 'test_collection',
       MCP_OAUTH_CLIENTS: '[]',
     };
     delete env.CALLBACK_ALLOWED_HOSTS;
     if (mode === 'defaults') {
       for (const name of ['GCP_PROJECT_ID', 'TASKS_LOCATION', 'IDENTITY_PLATFORM_PROJECT_ID',
-        'TASKS_QUEUE', 'TASK_CALLER_SERVICE_ACCOUNT', 'SUBSCRIPTION_KMS_KEY']) delete env[name];
+        'TASKS_QUEUE', 'TASK_CALLER_SERVICE_ACCOUNT']) delete env[name];
     }
     const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
       env, stdio: ['ignore', 'pipe', 'pipe'], signal: AbortSignal.timeout(10_000),

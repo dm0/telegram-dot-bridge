@@ -1,6 +1,6 @@
 import { createHmac, randomBytes } from 'node:crypto';
 import { equal, hash } from '../security.js';
-import type { Principal, Sealer, Store } from '../model.js';
+import type { Principal, Store } from '../model.js';
 
 export const random = () => randomBytes(32).toString('base64url');
 export const digest = (value: string) => Buffer.from(hash(value), 'hex').toString('base64url');
@@ -28,9 +28,9 @@ const key = (id: string) => `oauth:${hash(id)}`;
 
 // Each flow and its entire grant/token family live in ONE Firestore document.
 // A single transaction consumes a code or rotates refresh; no multi-document
-// commit window can create a second grant. Only hashes and KMS ciphertext persist.
+// commit window can create a second grant.
 export class OAuthStore {
-  constructor(private store: Store, private sealer: Sealer, private now: () => number) {}
+  constructor(private store: Store, private now: () => number) {}
   private live(flow: Flow | undefined): flow is Flow { return !!flow && flow.expiresAt > this.now(); }
   async read(id: string) { const flow = await this.store.get<Flow>(key(id)); return this.live(flow) ? flow : undefined; }
   async browser(cookie: string | undefined, phase: Flow['phase']) {
@@ -42,10 +42,9 @@ export class OAuthStore {
   }
   async create(authorization: Authorization, google: { state: string; sessionId: string }) {
     const id = random(); const cookie = `${id}.${random()}`;
-    const googleSession = await this.sealer.seal(google.sessionId, key(id));
     await this.store.change<Flow, void>(key(id), previous => {
       if (previous) throw new Error('Unexpected flow collision');
-      return { value: { phase: 'login', authorization, browserHash: hash(cookie), googleState: google.state, googleSession, expiresAt: this.now() + LOGIN_LIFETIME }, result: undefined };
+      return { value: { phase: 'login', authorization, browserHash: hash(cookie), googleState: google.state, googleSession: google.sessionId, expiresAt: this.now() + LOGIN_LIFETIME }, result: undefined };
     });
     return cookie;
   }
@@ -57,7 +56,7 @@ export class OAuthStore {
       return { value: { ...current, phase: 'verifying' }, result: current };
     });
     if (!flow) return undefined;
-    return { id: read.id, flow, sessionId: await this.sealer.open(flow.googleSession, key(read.id)) };
+    return { id: read.id, flow, sessionId: flow.googleSession };
   }
   async consent(id: string, identity: { uid: string; authenticatedAt: number }) {
     await this.store.change<Flow, void>(key(id), flow => {
@@ -90,12 +89,12 @@ export class OAuthStore {
   async exchange(code: string, verifier: string, binding: { clientId: string; redirectUri: string; issuer: string; resource: string }) {
     const match = codePattern.exec(code); if (!match) return undefined;
     const id = match[1]!;
-    const seed = random(); const encrypted = await this.sealer.seal(seed, key(id));
+    const seed = random();
     return this.store.change<Flow, Tokens | undefined>(key(id), flow => {
       if (!this.live(flow) || flow.phase !== 'code' || !flow.uid || flow.authenticatedAt === undefined || !equal(flow.codeHash ?? '', hash(code)) ||
           !equal(flow.authorization.challenge, digest(verifier)) ||
           Object.entries(binding).some(([field, value]) => flow.authorization[field as keyof Authorization] !== value)) return { value: flow!, result: undefined };
-      const result = this.tokens(id, { ...flow, phase: 'grant', codeHash: '', seed: encrypted, generation: 0, revoked: false, expiresAt: this.now() + GRANT_LIFETIME }, seed)!;
+      const result = this.tokens(id, { ...flow, phase: 'grant', codeHash: '', seed, generation: 0, revoked: false, expiresAt: this.now() + GRANT_LIFETIME }, seed)!;
       return { value: result.flow, result: result.tokens };
     });
   }
@@ -105,7 +104,7 @@ export class OAuthStore {
     const id = match[1]!; const generation = Number(match[2]);
     const previous = await this.read(id);
     if (!previous?.seed || previous.phase !== 'grant') return undefined;
-    const seed = await this.sealer.open(previous.seed, key(id));
+    const seed = previous.seed;
     // Authenticate even old generations before treating a request as replay.
     if (!equal(this.refresh(id, generation, seed), token)) return undefined;
     return this.store.change<Flow, Tokens | undefined>(key(id), flow => {

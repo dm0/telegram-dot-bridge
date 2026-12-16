@@ -9,8 +9,8 @@ Telegram sendMessage ← MCP-инструмент send_reply ← фоновая 
 
 Реализован минимальный сервер на TypeScript / Node.js 24 в `app/`: Telegram webhook,
 аутентифицированный MCP Streamable HTTP, подписки MCP Events, доставка через Cloud
-Tasks и инструмент `send_reply`. Состояние хранится в Firestore, секреты подписки
-зашифрованы Cloud KMS. OpenAI API-ассистент и локальное Codex-реле не используются.
+Tasks и инструмент `send_reply`. Состояние хранится в Firestore.
+OpenAI API-ассистент и локальное Codex-реле не используются.
 Реальный фоновой запуск конкретного Dot пока не проверен: для этого нужны GCP,
 OAuth-подключение, плагин и явный тестовый релиз.
 
@@ -224,7 +224,7 @@ projects/PROJECT_ID/locations/REGION/connections/CONNECTION/repositories/REPOSIT
 
 ```bash
 gcloud services enable firestore.googleapis.com cloudtasks.googleapis.com \
-  cloudkms.googleapis.com --project="$BRIDGE_PROJECT"
+  --project="$BRIDGE_PROJECT"
 
 gcloud firestore databases create --database='(default)' \
   --project="$BRIDGE_PROJECT" --location="$BRIDGE_REGION" --type=firestore-native
@@ -233,19 +233,11 @@ gcloud tasks queues create bridge-delivery --project="$BRIDGE_PROJECT" \
   --location="$BRIDGE_REGION" --max-attempts=16 --min-backoff=30s --max-backoff=300s \
   --max-concurrent-dispatches=1 --max-dispatches-per-second=1
 
-gcloud kms keyrings create bridge --project="$BRIDGE_PROJECT" --location="$BRIDGE_REGION"
-gcloud kms keys create subscriptions --project="$BRIDGE_PROJECT" \
-  --location="$BRIDGE_REGION" --keyring=bridge --purpose=encryption
-
 gcloud projects add-iam-policy-binding "$BRIDGE_PROJECT" \
   --member="serviceAccount:$BRIDGE_RUNTIME_SA" --role=roles/datastore.user
 gcloud tasks queues add-iam-policy-binding bridge-delivery --project="$BRIDGE_PROJECT" \
   --location="$BRIDGE_REGION" --member="serviceAccount:$BRIDGE_RUNTIME_SA" \
   --role=roles/cloudtasks.enqueuer
-gcloud kms keys add-iam-policy-binding subscriptions --project="$BRIDGE_PROJECT" \
-  --location="$BRIDGE_REGION" --keyring=bridge \
-  --member="serviceAccount:$BRIDGE_RUNTIME_SA" --role=roles/cloudkms.cryptoKeyEncrypterDecrypter
-
 gcloud iam service-accounts create bridge-task-caller --project="$BRIDGE_PROJECT"
 export BRIDGE_TASK_SA="bridge-task-caller@$BRIDGE_PROJECT.iam.gserviceaccount.com"
 gcloud iam service-accounts add-iam-policy-binding "$BRIDGE_TASK_SA" \
@@ -404,7 +396,6 @@ Cloud Build. Остальные задайте вручную на функци�
 | `IDENTITY_PLATFORM_PROJECT_ID` | `GCP_PROJECT_ID` |
 | `TASKS_QUEUE` | `bridge-delivery` |
 | `TASK_CALLER_SERVICE_ACCOUNT` | `bridge-task-caller@<GCP_PROJECT_ID>.iam.gserviceaccount.com` |
-| `SUBSCRIPTION_KMS_KEY` | `projects/<GCP_PROJECT_ID>/locations/<TASKS_LOCATION>/keyRings/bridge/cryptoKeys/subscriptions` |
 | `PUBLIC_URL` | Детерминированный URL Cloud Run из имени сервиса, номера проекта и региона |
 | `FIRESTORE_DATABASE` | `(default)` |
 | `STATE_COLLECTION` | `telegram_dot_bridge` |
@@ -414,7 +405,7 @@ Cloud Build. Остальные задайте вручную на функци�
 
 Укажите `ALLOWED_TELEGRAM_USER_ID`, `ALLOWED_TELEGRAM_CHAT_ID`, `ALLOWED_IDENTITY_UID`
 и три значения из таблицы ручных переменных. Имена ресурсов по умолчанию
-предполагают, что очередь, сервисный аккаунт и ключ KMS уже созданы.
+предполагают, что очередь и сервисный аккаунт уже созданы.
 [Метаданные Cloud Run](https://docs.cloud.google.com/run/docs/container-contract#metadata-server).
 
 `PUBLIC_URL` должен быть корневым HTTPS origin без пути: он используется как OAuth
@@ -468,8 +459,9 @@ issuer, resource и PKCE. Access token живёт десять минут; grant
 
 Подтверждённый replay старого refresh token отзывает семью, включая access tokens
 и её MCP-подписку. Для защиты от поддельного replay MAC старого поколения проверяется
-до отзыва. Seed семьи и Identity Toolkit session ID зашифрованы KMS; access/code/cookie
-хранятся только в виде хэшей. Вся семья хранится в одном документе Firestore, поэтому
+до отзыва. Seed семьи и Identity Toolkit session ID хранятся в Firestore без
+дополнительного шифрования приложением. Access token, код и cookie проверяются
+по сохранённым хэшам. Вся семья хранится в одном документе Firestore, поэтому
 код и refresh невозможно успешно погасить дважды при конкурентных запросах.
 Одновременно сохраняются максимум 32 действующих access tokens на grant; слишком
 частый refresh отклоняется. Успешная проверка MCP-токенов не кэшируется в процессе.
@@ -508,8 +500,8 @@ Firestore collection по умолчанию `telegram_dot_bridge`: докуме
 свежую подпись. Перед каждым отправлением проверяется активность и срок подписки.
 На HTTP 410/413, прочих постоянных ошибках и исчерпании попыток доставка прекращается.
 
-Секрет подписки шифруется KMS с subscription ID как authenticated context. При
-ротации старый ключ подписывает вместе с новым ещё пять минут. Подписка ограничена
+Секрет подписки хранится в Firestore без дополнительного шифрования приложением.
+При ротации старый ключ подписывает вместе с новым ещё пять минут. Подписка ограничена
 сутками и сроком OAuth access token; ChatGPT должен обновить её до `refreshBefore`.
 Без продления сервер прекращает доставку. Replay/cursor не поддерживается;
 входящие сообщения без активной подписки подтверждаются и пропускаются.
@@ -612,8 +604,8 @@ Python-тесты читают настоящий `cloudbuild.yaml` и испо�
 
 `npm start` запускает Functions Framework на порту 3000. Без облачной конфигурации
 `/health` отвечает 200, остальные рабочие маршруты — 503. Тестовые адаптеры не
-включаются переменной окружения: production всегда использует OAuth, Firestore,
-KMS и Cloud Tasks. Identity Platform SDK в тестах подменён; настоящая проверка Google
+включаются переменной окружения: production всегда использует OAuth, Firestore
+и Cloud Tasks. Identity Platform SDK в тестах подменён; настоящая проверка Google
 подписи/отзыва, IAM, Cloud Build, OAuth login/refresh и «пинг → ответ»
 через конкретный Dot требуют отдельной проверки после явного релиза.
 
