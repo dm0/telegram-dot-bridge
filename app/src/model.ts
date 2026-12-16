@@ -39,11 +39,15 @@ export interface Dependencies {
   store: Store;
   authenticate(token: string): Promise<Principal>;
   checkSubscription(subscription: Subscription): Promise<boolean>;
+  // The event consumer must distinguish running, paused and deleted tasks.
+  // Subscription expiry and webhook challenge success are not sufficient.
+  confirmBackgroundSubscription?(subscription: Subscription): Promise<boolean>;
   mountOAuth?(app: import('express').Express): void;
   authenticateTask(token: string): Promise<void>;
   postCallback(url: string, body: string, headers: Record<string, string>, signal?: AbortSignal): Promise<CallbackResponse>;
   enqueue(eventId: string): Promise<'queued' | 'queue_already_exists'>;
   sendTelegram(chatId: string, messageId: number, text: string, threadId?: number): Promise<number>;
+  sendSubscribedTelegram?(chatId: string, text: string, threadId?: number): Promise<number>;
   answerGuestProbe?(queryId: string): Promise<void>;
   sendGroupProbe?(chatId: string, messageId: number, threadId?: number): Promise<void>;
   isPrivateFamilyChat?(chatId: string, threadId: number | null): Promise<boolean>;

@@ -140,3 +140,20 @@ test('inline admin responses acknowledge the callback and send the keyboard in t
     } },
   ]);
 });
+
+test('subscribed Telegram sends pass the saved topic without reply parameters', async () => {
+  const calls: Record<string, unknown>[] = [];
+  const telegram = telegramTransport({ adminUserId: '123' }, '9000:test-token', async (url, init) => {
+    const method = String(url).split('/').at(-1);
+    if (method === 'getMe') return Response.json({ ok: true, result: { id: 9000, is_bot: true, has_topics_enabled: true } });
+    assert.equal(method, 'sendMessage');
+    calls.push(JSON.parse(init?.body as string));
+    return Response.json({ ok: true, result: { message_id: 42 } });
+  });
+  assert.equal(await telegram.sendSubscribedTelegram!('123', 'private', 71), 42);
+  assert.equal(await telegram.sendSubscribedTelegram!('-10012345', 'group topic', 72), 42);
+  assert.deepEqual(calls, [
+    { chat_id: '123', text: 'private', message_thread_id: 71, link_preview_options: { is_disabled: true } },
+    { chat_id: '-10012345', text: 'group topic', message_thread_id: 72, link_preview_options: { is_disabled: true } },
+  ]);
+});

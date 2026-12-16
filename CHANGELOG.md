@@ -7,6 +7,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- Prepare idempotent background Telegram sends to an exact subscribed route. Keep the tool unavailable until the event consumer can confirm that a subscription is currently running.
+
 ## [0.8.0] - 2026-12-16
 
 ### Added

@@ -1460,3 +1460,166 @@ test('expired events reject new and repeated reply IDs while awaiting physical T
   assert.equal(f.replies.length, 1);
   assert.equal(f.deliveries.length, 1);
 });
+
+async function backgroundFixture() {
+  const plain = { ...family, chatId: '-1009876543210' };
+  const f = await fixture(config, [family, plain]);
+  const authenticate = f.deps.authenticate;
+  f.deps.authenticate = async token => ({
+    ...await authenticate(token === 'other-grant' ? 'owner-token' : token),
+    grantId: token === 'other-grant' ? 'other-grant' : 'owner-grant',
+  });
+  const sent: { chatId: string; text: string; threadId?: number }[] = [];
+  f.deps.confirmBackgroundSubscription = async () => true;
+  f.deps.sendSubscribedTelegram = async (chatId, text, threadId) => {
+    sent.push({ chatId, text, threadId });
+    return 990 + sent.length;
+  };
+  f.deps.isPrivateFamilyChat = async (chatId, thread) => chatId === family.chatId ? thread !== null : chatId === plain.chatId && thread === null;
+  f.deps.verifyGroup = async chatId => ({ botId: family.botId, botUsername: chatId === plain.chatId ? plain.botUsername : family.botUsername });
+  await f.restart();
+  const deliveryId = (label = 'daily-report') => new Date(f.deps.now()).toISOString().slice(0, 19) + 'Z/' + label;
+  const call = (route_key: string, delivery_id: string, text = 'synthetic report', extra = {}, token = 'owner-token') =>
+    f.rpc('tools/call', { name: 'send_subscribed_message', arguments: { route_key, delivery_id, text, ...extra } },
+      { authorization: `Bearer ${token}` });
+  const subscribe = (chat_id: string, route_key: string, url = 'https://callback.example/background') =>
+    f.rpc('events/subscribe', {
+      name: 'telegram.message.received', arguments: { chat_id, route_key },
+      delivery: { mode: 'webhook', url, secret: f.signingKey },
+    });
+  return { ...f, sent, deliveryId, call, subscribeRoute: subscribe, plain };
+}
+
+test('background messages use the exact existing subscription route without an event', async () => {
+  const f = await backgroundFixture();
+  const plainDm = 'private:123:chat';
+  const privateTopic = 'private:123:71';
+  const plainGroup = `regular:${f.plain.chatId}:group`;
+  const confirm = f.deps.confirmBackgroundSubscription;
+  delete f.deps.confirmBackgroundSubscription;
+  await f.restart();
+  assert.ok((await f.subscribe()).result.id);
+  const existing = await f.store.get<Subscription>('subscription');
+  f.deps.confirmBackgroundSubscription = confirm;
+  await f.restart();
+  assert.ok((await f.call(plainDm, f.deliveryId())).result.structuredContent.message_id);
+  assert.deepEqual(await f.store.get<Subscription>('subscription'), existing);
+  f.deps.privateTopicsEnabled = async () => true;
+  assert.ok((await f.subscribeRoute('123', privateTopic)).result.id);
+  assert.ok((await subscribeFamily(f)).result.id);
+  assert.ok((await f.subscribeRoute(f.plain.chatId, plainGroup)).result.id);
+  for (const route of [privateTopic, routeFor(71), plainGroup]) {
+    assert.equal((await f.call(route, f.deliveryId())).result.structuredContent.state, 'sent');
+  }
+  assert.deepEqual(f.sent.map(item => [item.chatId, item.threadId]), [
+    ['123', undefined], ['123', 71], [family.chatId, 71], [f.plain.chatId, undefined],
+  ]);
+  for (const route of [plainDm, 'private:123:072', 'private:456:71', routeFor(72), `regular:${f.plain.chatId}:71`]) {
+    assert.equal((await f.call(route, f.deliveryId('mismatch'))).error.code, -32602);
+  }
+  for (const extra of [{ chat_id: '456' }, { thread_id: 72 }, { event_id: 'tg_1' }]) {
+    assert.equal((await f.call(privateTopic, f.deliveryId('mismatch'), 'test', extra)).error.code, -32602);
+  }
+  assert.equal((await f.call(privateTopic, f.deliveryId('foreign'), 'test', {}, 'other-grant')).error.code, -32602);
+  assert.equal(f.sent.length, 4);
+  assert.equal(f.deliveries.length, 0);
+});
+
+test('background sending fails closed without proof or after pause, expiry, deletion, unsubscribe or loss of group membership', async () => {
+  const disabled = await fixture();
+  const result = await disabled.rpc('tools/call', { name: 'send_subscribed_message', arguments: {} });
+  assert.equal(result.error.code, -32601);
+  assert.equal((await disabled.rpc('tools/list')).result.tools.some((tool: { name: string }) => tool.name === 'send_subscribed_message'), false);
+
+  const f = await backgroundFixture();
+  const route = routeFor(71);
+  const key = `subscription:${route}`;
+  assert.ok((await subscribeFamily(f)).result.id);
+  const active = (await f.store.get<Subscription>(key))!;
+  const attempt = () => f.call(route, f.deliveryId());
+  const wire = f.deps.verifyGroup;
+  f.deps.verifyGroup = async () => undefined;
+  assert.equal((await attempt()).error.code, -32602);
+  f.deps.verifyGroup = wire;
+  f.deps.confirmBackgroundSubscription = async () => false;
+  await f.restart();
+  assert.equal((await attempt()).error.code, -32602); // The local row is still active while paused remotely.
+  f.deps.confirmBackgroundSubscription = async () => { throw new Error('no live status'); };
+  await f.restart();
+  assert.equal((await attempt()).error.code, -32602);
+  f.deps.confirmBackgroundSubscription = async () => true;
+  await f.restart();
+
+  for (const subscription of [
+    { ...active, owner: 'other' }, { ...active, expiresAt: f.deps.now() },
+    { ...active, chatId: f.plain.chatId }, { ...active, routeKey: routeFor(72) },
+  ]) {
+    await f.store.change<Subscription, void>(key, () => ({ value: subscription, result: undefined }));
+    assert.equal((await attempt()).error.code, -32602);
+  }
+  f.store.values.delete(key);
+  assert.equal((await attempt()).error.code, -32602);
+  await f.store.change<Subscription, void>(key, () => ({ value: active, result: undefined }));
+  const unsubscribe = () => f.rpc('events/unsubscribe', {
+    name: 'telegram.message.received', arguments: { chat_id: family.chatId, route_key: route },
+    delivery: { mode: 'webhook', url: 'https://callback.example/family/71' },
+  });
+  let checks = 0;
+  f.deps.confirmBackgroundSubscription = async () => {
+    if (++checks === 2) assert.ok((await unsubscribe()).result);
+    return true;
+  };
+  await f.restart();
+  assert.equal((await attempt()).error.code, -32602);
+  assert.equal((await f.store.get<Subscription>(key))!.active, false);
+  assert.equal((await attempt()).error.code, -32602);
+  assert.equal(f.sent.length, 0);
+});
+
+test('background delivery is atomic, bounded and cannot resume after its timestamp expires', { timeout: 10_000 }, async () => {
+  const f = await backgroundFixture();
+  assert.ok((await f.subscribe()).result.id);
+  const route = 'private:123:chat';
+  const id = f.deliveryId();
+  const original = f.deps.sendSubscribedTelegram!;
+  let entered!: () => void;
+  let release!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const persist = new Promise<void>(resolve => { release = resolve; });
+  f.deps.sendSubscribedTelegram = async (chatId, text, threadId) => {
+    if (text === 'slow') {
+      entered();
+      await persist;
+    }
+    if (text === 'unknown') throw new Error('response lost');
+    return original(chatId, text, threadId);
+  };
+  await f.restart();
+  const pending = f.call(route, id, 'slow');
+  await started;
+  try {
+    assert.equal((await f.call(route, id, 'slow')).result.structuredContent.state, 'sending');
+    assert.equal((await f.call(route, id, 'different')).error.code, -32602);
+  } finally {
+    release();
+  }
+  assert.equal((await pending).result.structuredContent.state, 'sent');
+  const unknown = f.deliveryId('uncertain');
+  assert.equal((await f.call(route, unknown, 'unknown')).result.structuredContent.state, 'unknown');
+  assert.equal((await f.call(route, unknown, 'unknown')).result.structuredContent.state, 'unknown');
+  for (let index = 2; index < 8; index++) {
+    assert.equal((await f.call(route, f.deliveryId(`planned-${index}`))).result.structuredContent.state, 'sent');
+  }
+  assert.equal((await f.call(route, f.deliveryId('over-limit'))).error.code, -32602);
+  assert.equal(f.sent.length, 7);
+  const buckets = [...f.store.values.entries()].filter(([key]) => key.startsWith('background-delivery:'));
+  assert.equal(buckets.length, 1);
+  assert.doesNotMatch(JSON.stringify(buckets), /synthetic report|slow/);
+  f.advance(86_400_000);
+  await f.store.change<Subscription, void>('subscription', current => ({
+    value: { ...current!, expiresAt: f.deps.now() + 60_000 }, result: undefined,
+  }));
+  f.store.values.delete(buckets[0]![0]);
+  assert.equal((await f.call(route, id, 'slow')).error.code, -32602);
+  assert.equal(f.sent.length, 7);
+});

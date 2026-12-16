@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { Firestore } from '@google-cloud/firestore';
+import { reserveBackgroundDelivery } from '../src/background-delivery.js';
 import { FirestoreStore } from '../src/gcp.js';
 import { OAuthStore, digest, type Flow } from '../src/auth/store.js';
 import { observeRoute, recentRoutes, RECENT_ROUTES_KEY, RECENT_ROUTE_TTL } from '../src/recent-routes.js';
@@ -140,6 +141,28 @@ test('plain private reply receipts are inside the expiring event and writes do n
     assert.equal((await db.collection(collection).get()).size, 1);
   } finally {
     await doc.delete();
+    await db.terminate();
+  }
+});
+
+test('background reservation is atomic in Firestore and its TTL keeps the daily bucket past the last valid retry', { skip: !emulator, timeout: 60_000 }, async () => {
+  assert.match(emulator!, /^(127\.0\.0\.1|localhost):[0-9]+$/);
+  const db = new Firestore({ projectId: 'demo-telegram-dot-bridge' });
+  const collection = 'background_ttl_test_' + randomUUID().replaceAll('-', '');
+  const store = new FirestoreStore(db, collection);
+  const now = Date.parse('2026-12-16T23:59:59Z');
+  const id = '2026-12-16T23:59:59Z/synthetic';
+  try {
+    const reserve = () => reserveBackgroundDelivery(store, 'owner', 'private:123:71', id, 'mock report', () => now);
+    const results = await Promise.all([reserve(), reserve()]);
+    assert.equal(results.filter(result => result.claimed).length, 1);
+    const doc = (await db.collection(collection).get()).docs[0]!.data();
+    assert.equal(doc.deleteAfter.toMillis(), Date.parse('2026-12-18T00:00:00Z'));
+    assert.equal(doc.deliveries.length, 1);
+    assert.doesNotMatch(JSON.stringify(doc), /mock report/);
+  } finally {
+    const docs = await db.collection(collection).get();
+    await Promise.all(docs.docs.map(doc => doc.ref.delete()));
     await db.terminate();
   }
 });

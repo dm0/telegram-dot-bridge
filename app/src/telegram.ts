@@ -5,7 +5,7 @@ export function telegramTransport(
   config: Pick<Config, 'adminUserId'>,
   botToken: string,
   fetchTelegram: typeof fetch = fetch,
-): Pick<Dependencies, 'isPrivateFamilyChat' | 'privateTopicsEnabled' | 'verifyGroup' | 'getGroupTitle' | 'answerAdminCallback' | 'sendAdmin' | 'sendTelegram' | 'answerGuestProbe' | 'sendGroupProbe'> {
+): Pick<Dependencies, 'isPrivateFamilyChat' | 'privateTopicsEnabled' | 'verifyGroup' | 'getGroupTitle' | 'answerAdminCallback' | 'sendAdmin' | 'sendTelegram' | 'sendSubscribedTelegram' | 'answerGuestProbe' | 'sendGroupProbe'> {
   async function request(method: 'getMe' | 'getChat' | 'getChatMember' | 'sendMessage' | 'answerGuestQuery' | 'answerCallbackQuery', body: Record<string, unknown>) {
     const response = await fetchTelegram(`https://api.telegram.org/bot${botToken}/${method}`, {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10_000),
@@ -89,20 +89,29 @@ export function telegramTransport(
       const chat = await request('getChat', { chat_id: chatId });
       return closedGroup(chat, chatId) && (chat.is_forum === true) === (threadId !== null);
     },
-    async sendTelegram(chatId, messageId, text, threadId) {
-      // Group sends are authorized by the stored event and the live registry in the MCP handler.
-      const family = /^-[1-9]\d*$/.test(chatId) && Number.isSafeInteger(Number(chatId));
-      if (!family && chatId !== config.adminUserId) throw new Error('Chat not allowed');
-      if (!family && await privateTopicsEnabled() !== (threadId !== undefined)) throw new Error('Private chat topic mode changed');
-      const result = await request('sendMessage', {
-        chat_id: chatId, text,
-        // Supergroup General uses the default destination. Private topic IDs are sent explicitly.
-        ...(threadId !== undefined && (!family || threadId !== 1) ? { message_thread_id: threadId } : {}),
-        reply_parameters: { message_id: messageId, allow_sending_without_reply: !family && threadId === undefined },
-        link_preview_options: { is_disabled: true },
-      });
-      if (!Number.isSafeInteger(result.message_id)) throw new Error('Telegram delivery unconfirmed');
-      return result.message_id as number;
+    sendTelegram(chatId, messageId, text, threadId) {
+      return sendText(chatId, text, threadId, messageId);
+    },
+    sendSubscribedTelegram(chatId, text, threadId) {
+      return sendText(chatId, text, threadId);
     },
   };
+
+  async function sendText(chatId: string, text: string, threadId?: number, messageId?: number) {
+    // Group sends are authorized by the saved event or active subscription and the live registry.
+    const family = /^-[1-9]\d*$/.test(chatId) && Number.isSafeInteger(Number(chatId));
+    if (!family && chatId !== config.adminUserId) throw new Error('Chat not allowed');
+    if (!family && await privateTopicsEnabled() !== (threadId !== undefined)) throw new Error('Private chat topic mode changed');
+    const result = await request('sendMessage', {
+      chat_id: chatId, text,
+      // Supergroup General uses the default destination. Private topic IDs are sent explicitly.
+      ...(threadId !== undefined && (!family || threadId !== 1) ? { message_thread_id: threadId } : {}),
+      ...(messageId === undefined ? {} : {
+        reply_parameters: { message_id: messageId, allow_sending_without_reply: !family && threadId === undefined },
+      }),
+      link_preview_options: { is_disabled: true },
+    });
+    if (!Number.isSafeInteger(result.message_id)) throw new Error('Telegram delivery unconfirmed');
+    return result.message_id as number;
+  }
 }
