@@ -29,7 +29,7 @@ export interface Dependencies {
   checkSubscription(subscription: Subscription): Promise<boolean>;
   mountOAuth?(app: import('express').Express): void;
   authenticateTask(token: string): Promise<void>;
-  postCallback(url: string, body: string, headers: Record<string, string>): Promise<CallbackResponse>;
+  postCallback(url: string, body: string, headers: Record<string, string>, signal?: AbortSignal): Promise<CallbackResponse>;
   enqueue(eventId: string): Promise<void>;
   sendTelegram(chatId: string, messageId: number, text: string): Promise<number>;
   now(): number;

@@ -43,6 +43,7 @@ async function fixture() {
   const replies: { chat: string; message: number; text: string }[] = [];
   const deliveries: { body: string; headers: Record<string, string> }[] = [];
   let autoReply = false;
+  let failNext = false;
   let now = Date.now();
   let base = '';
   const deps: Dependencies = {
@@ -57,6 +58,10 @@ async function fixture() {
       new Webhook(signingKey).verify(body, headers);
       const event = JSON.parse(body);
       if (event.type === 'verification') return { status: 200, body: JSON.stringify({ challenge: event.challenge }) };
+      if (failNext) {
+        failNext = false;
+        return { status: 503, body: '' };
+      }
       deliveries.push({ body, headers });
       if (autoReply) {
         const reply = await rpc('tools/call', { name: 'send_reply', arguments: { event_id: event.eventId, text: `понг ${event.data.text.slice(5)}` } });
@@ -86,6 +91,7 @@ async function fixture() {
   return { deps, store, signingKey, queue, replies, deliveries, post, rpc, subscribe, update, telegram, deliver,
     async restart() { base = await listen(createApp(config, deps)); },
     advance(ms: number) { now += ms; }, enableAutoReply() { autoReply = true; },
+    failNextDelivery() { failNext = true; },
   };
 }
 
@@ -96,7 +102,8 @@ test('HTTP ping → signed MCP event → tool reply; duplicates and restart yiel
   assert.equal(persisted?.secret, f.signingKey);
   f.enableAutoReply();
   assert.equal((await f.telegram()).status, 200);
-  assert.deepEqual([...f.queue], ['tg_42']);
+  assert.equal(f.queue.size, 0);
+  assert.deepEqual(f.replies, [{ chat: '123', message: 7, text: 'понг marker' }]);
   await f.restart();
   assert.equal((await f.deliver()).status, 204);
   assert.deepEqual(f.replies, [{ chat: '123', message: 7, text: 'понг marker' }]);
@@ -176,7 +183,7 @@ test('idempotent refresh, single callback and unsubscribe stop queued delivery',
   const epoch = (await f.store.get<Subscription>('subscription'))!.epoch;
   assert.equal((await f.subscribe()).result.id, first.id);
   assert.equal((await f.store.get<Subscription>('subscription'))!.epoch, epoch);
-  await f.telegram();
+  f.failNextDelivery(); await f.telegram();
   const unsubscribe = { name: 'telegram.message.received', arguments: { chat_id: '123' }, delivery: { mode: 'webhook', url: 'https://callback.example/dot' } };
   assert.deepEqual((await f.rpc('events/unsubscribe', unsubscribe)).result, {});
   assert.deepEqual((await f.rpc('events/unsubscribe', unsubscribe)).result, {});
@@ -187,6 +194,7 @@ test('idempotent refresh, single callback and unsubscribe stop queued delivery',
 
 test('enqueue failure is retried using the durable inbound record', async () => {
   const f = await fixture(); await f.subscribe();
+  f.failNextDelivery();
   const enqueue = f.deps.enqueue;
   f.deps.enqueue = async () => { throw new Error('Queue unavailable'); };
   assert.equal((await f.telegram()).status, 503);
@@ -194,6 +202,78 @@ test('enqueue failure is retried using the durable inbound record', async () => 
   f.deps.enqueue = enqueue;
   assert.equal((await f.telegram()).status, 200);
   assert.deepEqual([...f.queue], ['tg_42']);
+  assert.equal(f.deliveries.length, 0);
+  assert.equal((await f.deliver()).status, 204);
+  assert.equal(f.deliveries.length, 1);
+});
+
+test('a concurrent Telegram retry leaves delivery with the first request', async () => {
+  const f = await fixture(); await f.subscribe();
+  const postCallback = f.deps.postCallback;
+  let markEntered!: () => void;
+  let release!: () => void;
+  const entered = new Promise<void>(resolve => { markEntered = resolve; });
+  const resume = new Promise<void>(resolve => { release = resolve; });
+  f.deps.postCallback = async (...args) => {
+    markEntered();
+    await resume;
+    return postCallback(...args);
+  };
+  const first = f.telegram();
+  await entered;
+  try {
+    assert.equal((await f.telegram()).status, 503);
+    assert.equal((await f.deliver()).status, 503);
+    assert.equal(f.queue.size, 0);
+  } finally { release(); }
+  assert.equal((await first).status, 200);
+  assert.equal(f.deliveries.length, 1);
+  assert.equal(f.queue.size, 0);
+});
+
+test('a direct callback timeout falls back to Cloud Tasks with the same signed event', async () => {
+  const f = await fixture(); await f.subscribe();
+  const bodies: string[] = [];
+  f.deps.postCallback = async (_url, body, headers, signal) => {
+    new Webhook(f.signingKey).verify(body, headers);
+    assert.equal(headers['webhook-id'], 'tg_42');
+    bodies.push(body);
+    if (signal) {
+      if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+      signal.throwIfAborted();
+    }
+    return { status: 202, body: '' };
+  };
+  assert.equal((await f.telegram()).status, 200);
+  assert.deepEqual([...f.queue], ['tg_42']);
+  await f.restart();
+  assert.equal((await f.deliver()).status, 204);
+  assert.equal(bodies.length, 2);
+  assert.equal(bodies[0], bodies[1]);
+});
+
+test('Telegram retries recover an interrupted direct delivery after the lease expires', async () => {
+  const f = await fixture(); await f.subscribe();
+  const change = f.store.change.bind(f.store);
+  let loseResult = true;
+  f.store.change = async <T, R>(key: string, fn: (value: T | undefined) => { value: T | undefined; result: R }) => change<T, R>(key, current => {
+    const changed = fn(current);
+    if (loseResult && (changed.value as Message | undefined)?.delivery === 'delivered') {
+      loseResult = false;
+      throw new Error('Simulated storage outage after callback delivery');
+    }
+    return changed;
+  });
+  assert.equal((await f.telegram()).status, 503);
+  assert.equal((await f.telegram()).status, 503);
+  assert.equal(f.queue.size, 0);
+  f.advance(30_001);
+  assert.equal((await f.telegram()).status, 200);
+  assert.equal(f.deliveries.length, 1);
+  assert.deepEqual([...f.queue], ['tg_42']);
+  assert.equal((await f.deliver()).status, 204);
+  assert.equal(f.deliveries.length, 2);
+  assert.equal(f.deliveries[0]!.body, f.deliveries[1]!.body);
 });
 
 test('concurrent first reply calls atomically reserve a single Telegram send', async () => {
@@ -216,9 +296,11 @@ test('ambiguous Telegram send is durable unknown and never automatically retried
 
 test('callback retries keep event ID; 410 and 413 stop; transient attempts are bounded', async () => {
   for (const status of [410, 413, 429, 503]) {
-    const f = await fixture(); await f.subscribe(); await f.telegram();
+    const f = await fixture(); await f.subscribe();
     const bodies: string[] = [];
     f.deps.postCallback = async (_url, body, headers) => { bodies.push(body); assert.equal(headers['webhook-id'], 'tg_42'); return { status, body: '' }; };
+    assert.equal((await f.telegram()).status, 200);
+    assert.deepEqual([...f.queue], status < 429 ? [] : ['tg_42']);
     for (let count = 0; count < 10; count++) await f.deliver();
     const message = (await f.store.get<Message>('event:tg_42'))!;
     assert.equal(message.delivery, status < 429 ? 'stopped' : 'exhausted');
@@ -228,7 +310,7 @@ test('callback retries keep event ID; 410 and 413 stop; transient attempts are b
 });
 
 test('expired subscription prevents dispatch and late tool replies', async () => {
-  const f = await fixture(); await f.subscribe(); await f.telegram();
+  const f = await fixture(); await f.subscribe(); f.failNextDelivery(); await f.telegram();
   f.advance(3_600_001);
   assert.equal((await f.deliver()).status, 204);
   assert.equal(f.deliveries.length, 0);
@@ -263,6 +345,7 @@ test('another active callback is rejected and changing allowed owner revokes dis
     name: 'telegram.message.received', arguments: { chat_id: '123' },
     delivery: { mode: 'webhook', url: 'https://callback.example/other-dot', secret: old.secret },
   })).error.code, -32602);
+  f.failNextDelivery();
   await f.telegram();
   await f.store.change<Subscription, void>('subscription', current => ({ value: { ...current!, owner: 'revoked-owner' }, result: undefined }));
   assert.equal((await f.deliver()).status, 204);
@@ -289,7 +372,7 @@ test('crash after Telegram send but before persisting receipt cannot send again'
 });
 
 test('persisted chat filter is checked on ingestion, dispatch and tools', async () => {
-  const f = await fixture(); await f.subscribe(); await f.telegram();
+  const f = await fixture(); await f.subscribe(); f.failNextDelivery(); await f.telegram();
   await f.store.change<Subscription, void>('subscription', current => ({ value: { ...current!, chatId: '456' }, result: undefined }));
   await f.telegram(f.update(43));
   assert.deepEqual([...f.queue], ['tg_42']);

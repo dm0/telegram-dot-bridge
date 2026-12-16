@@ -7,6 +7,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Changed
+
+- Send MCP events directly from the Telegram webhook on the first attempt. Queue retryable failures in Cloud Tasks with the same event ID.
+
 ## [0.1.6] - 2026-12-16
 
 ### Added

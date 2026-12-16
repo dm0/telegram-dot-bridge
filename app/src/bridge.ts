@@ -7,6 +7,9 @@ import { Fault, type Config, type Dependencies, type Message, type Principal, ty
 
 const EVENT = 'telegram.message.received';
 const DAY = 86_400_000;
+const DIRECT_CALLBACK_TIMEOUT = 2_000;
+const DELIVERY_LEASE = 30_000;
+const MAX_DELIVERY_ATTEMPTS = 8;
 const object = (value: unknown): Record<string, any> => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Fault(-32602, 'Expected object');
   return value as Record<string, any>;
@@ -71,7 +74,7 @@ export function createApp(config: Config, deps: Dependencies) {
     }));
   }
 
-  async function signedPost(subscription: Subscription, body: string, webhookId: string) {
+  async function signedPost(subscription: Subscription, body: string, webhookId: string, signal?: AbortSignal) {
     const date = new Date(deps.now());
     const signatures = [new Webhook(subscription.secret).sign(webhookId, date, body)];
     if (subscription.previousSecret && (subscription.rotateUntil ?? 0) > deps.now()) {
@@ -81,6 +84,29 @@ export function createApp(config: Config, deps: Dependencies) {
       'content-type': 'application/json', 'webhook-id': webhookId,
       'webhook-timestamp': String(Math.floor(date.getTime() / 1000)),
       'webhook-signature': signatures.join(' '), 'X-MCP-Subscription-Id': subscription.id,
+    }, signal);
+  }
+
+  async function deliverMessage(message: Message, signal?: AbortSignal): Promise<Message['delivery']> {
+    let state: Message['delivery'] = 'pending';
+    try {
+      const subscription = await deps.store.get<Subscription>('subscription');
+      if (!subscription?.active || subscription.chatId !== message.chatId || message.chatId !== config.allowedChat || message.userId !== config.allowedUser || subscription.owner !== config.allowedSubject || subscription.expiresAt <= deps.now() || subscription.id !== message.subscriptionId || subscription.epoch !== message.epoch || !await deps.checkSubscription(subscription)) {
+        state = 'stopped';
+      } else {
+        const event = { eventId: message.eventId, name: EVENT, timestamp: message.timestamp, cursor: null, data: {
+          event_id: message.eventId, chat_id: message.chatId, user_id: message.userId,
+          message_id: message.messageId, text: message.text,
+        } };
+        const response = await signedPost(subscription, JSON.stringify(event), message.eventId, signal);
+        if (response.status >= 200 && response.status < 300) state = 'delivered';
+        else if (response.status !== 408 && response.status !== 429 && response.status < 500) state = 'stopped';
+      }
+    } catch { /* Retry without logging secret-bearing errors. */ }
+    if (state === 'pending' && message.attempts >= MAX_DELIVERY_ATTEMPTS) state = 'exhausted';
+    return deps.store.change<Message, Message['delivery']>(eventKey(message.eventId), current => {
+      if (!current || current.leaseToken !== message.leaseToken) return { value: undefined, result: current?.delivery ?? 'stopped' };
+      return { value: { ...current, delivery: state, leaseUntil: 0 }, result: state };
     });
   }
 
@@ -282,18 +308,26 @@ export function createApp(config: Config, deps: Dependencies) {
       const subscription = await deps.store.get<Subscription>('subscription');
       if (!subscription?.active || subscription.chatId !== config.allowedChat || subscription.owner !== config.allowedSubject || subscription.expiresAt <= deps.now() || !await deps.checkSubscription(subscription)) { res.status(200).json({ ok: true }); return; }
       const eventId = `tg_${update.update_id}`;
+      const leaseToken = randomUUID();
       const message = await deps.store.change<Message, Message>(eventKey(eventId), current => {
-        const value: Message = current ?? {
+        if (current) return { value: undefined, result: current };
+        const now = deps.now();
+        const value: Message = {
           eventId, updateId: update.update_id, messageId: input.message_id, chatId: config.allowedChat,
           userId: config.allowedUser, text: input.text, timestamp: new Date(input.date * 1000).toISOString(),
-          createdAt: deps.now(), subscriptionId: subscription.id, epoch: subscription.epoch, owner: subscription.owner,
-          delivery: 'pending', attempts: 0,
+          createdAt: now, subscriptionId: subscription.id, epoch: subscription.epoch, owner: subscription.owner,
+          delivery: 'pending', attempts: 1, leaseToken, leaseUntil: now + DELIVERY_LEASE,
         };
         return { value, result: value };
       });
-      // Commit first, then enqueue, then ACK Telegram. On enqueue failure the
-      // retried update reuses the record and deterministic Cloud Tasks name.
-      if (message.delivery === 'pending') await deps.enqueue(eventId);
+      let state = message.delivery;
+      if (state === 'pending' && message.leaseToken === leaseToken) {
+        state = await deliverMessage(message, AbortSignal.timeout(DIRECT_CALLBACK_TIMEOUT));
+      } else if (state === 'pending' && (message.leaseUntil ?? 0) > deps.now()) {
+        // The current sender still owns delivery. ACK only once it finishes or a task is queued.
+        res.sendStatus(503); return;
+      }
+      if (state === 'pending') await deps.enqueue(eventId);
       res.status(200).json({ ok: true });
     } catch { res.sendStatus(503); }
   });
@@ -312,32 +346,14 @@ export function createApp(config: Config, deps: Dependencies) {
       const token = randomUUID();
       const message = await deps.store.change<Message, Message | null>(key, current => {
         if (!current) throw new Fault(-32602, 'Unknown event');
-        if (current.delivery !== 'pending') return { value: current, result: null };
+        if (current.delivery !== 'pending') return { value: undefined, result: null };
         if ((current.leaseUntil ?? 0) > deps.now()) throw new Fault(-32000, 'Delivery in progress');
-        if (current.attempts >= 8 || current.createdAt + DAY <= deps.now()) return { value: { ...current, delivery: 'exhausted' }, result: null };
-        const value: Message = { ...current, attempts: current.attempts + 1, leaseToken: token, leaseUntil: deps.now() + 30_000 };
+        if (current.attempts >= MAX_DELIVERY_ATTEMPTS || current.createdAt + DAY <= deps.now()) return { value: { ...current, delivery: 'exhausted' }, result: null };
+        const value: Message = { ...current, attempts: current.attempts + 1, leaseToken: token, leaseUntil: deps.now() + DELIVERY_LEASE };
         return { value, result: value };
       });
       if (!message) { res.sendStatus(204); return; }
-      let state: Message['delivery'] = 'pending';
-      try {
-        const subscription = await deps.store.get<Subscription>('subscription');
-        if (!subscription?.active || subscription.chatId !== message.chatId || message.chatId !== config.allowedChat || message.userId !== config.allowedUser || subscription.owner !== config.allowedSubject || subscription.expiresAt <= deps.now() || subscription.id !== message.subscriptionId || subscription.epoch !== message.epoch || !await deps.checkSubscription(subscription)) {
-          state = 'stopped';
-        } else {
-          const event = { eventId: message.eventId, name: EVENT, timestamp: message.timestamp, cursor: null, data: {
-            event_id: message.eventId, chat_id: message.chatId, user_id: message.userId,
-            message_id: message.messageId, text: message.text,
-          } };
-          const response = await signedPost(subscription, JSON.stringify(event), message.eventId);
-          if (response.status >= 200 && response.status < 300) state = 'delivered';
-          else if (response.status !== 408 && response.status !== 429 && response.status < 500) state = 'stopped';
-        }
-      } catch { /* Retry through Cloud Tasks, without logging secret-bearing errors. */ }
-      if (state === 'pending' && message.attempts >= 8) state = 'exhausted';
-      await deps.store.change<Message, void>(key, current => ({
-        value: current!.leaseToken === token ? { ...current!, delivery: state, leaseUntil: 0 } : current!, result: undefined,
-      }));
+      const state = await deliverMessage(message);
       res.sendStatus(state === 'pending' ? 503 : 204);
     } catch (error) { res.sendStatus(error instanceof Fault && error.code === -32602 ? 400 : 503); }
   });

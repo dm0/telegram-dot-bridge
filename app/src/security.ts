@@ -17,13 +17,13 @@ export function publicAddress(address: string): boolean {
   try { return ipaddr.process(address).range() === 'unicast'; } catch { return false; }
 }
 export function callbackTransport(hosts: string[]) {
-  return async (raw: string, body: string, headers: Record<string, string>): Promise<CallbackResponse> => {
+  return async (raw: string, body: string, headers: Record<string, string>, signal?: AbortSignal): Promise<CallbackResponse> => {
     const url = callbackUrl(raw, hosts);
     if (Buffer.byteLength(body) > 256 * 1024) throw new Error('Event too large');
     return new Promise((resolve, reject) => {
       const request = https.request(url, {
         method: 'POST', headers: { ...headers, 'content-length': String(Buffer.byteLength(body)) },
-        agent: false, ...{ autoSelectFamily: false }, signal: AbortSignal.timeout(10_000),
+        agent: false, ...{ autoSelectFamily: false }, signal: signal ?? AbortSignal.timeout(10_000),
         // Validate every resolution and pin the resulting address for this connection.
         // Keep the original URL hostname for Host, SNI and certificate verification.
         lookup(hostname, _options, done) {

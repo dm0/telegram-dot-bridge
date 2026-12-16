@@ -125,7 +125,6 @@ test('Identity Platform → consent → PKCE → opaque MCP token → Telegram r
   await f.post('/telegram/webhook', { update_id: 1, message: {
     message_id: 1, date: Math.floor(Date.now() / 1000), text: 'пинг marker', chat: { id: 123, type: 'private' }, from: { id: 123, is_bot: false },
   } }, { 'X-Telegram-Bot-Api-Secret-Token': cfg.telegramSecret });
-  await f.post('/tasks/deliver', { event_id: 'tg_1' }, { Authorization: 'Bearer test-task' });
   assert.equal(f.deliveries, 1);
   const reply = await f.mcp(tokens.access_token, 'tools/call', { name: 'send_reply', arguments: { event_id: 'tg_1', text: 'понг marker' } });
   assert.equal(((await reply.json()) as any).result.structuredContent.state, 'sent');
@@ -211,9 +210,12 @@ test('revoked OAuth family stops a queued MCP event before delivery', async () =
     name: 'telegram.message.received', arguments: { chat_id: '123' },
     delivery: { mode: 'webhook', url: 'https://callback.example/dot', secret: 'whsec_' + Buffer.alloc(32, 1).toString('base64') },
   });
+  const postCallback = f.deps.postCallback;
+  f.deps.postCallback = async () => ({ status: 503, body: '' });
   assert.equal((await f.post('/telegram/webhook', { update_id: 1, message: {
     message_id: 1, date: Math.floor(Date.now() / 1000), text: 'пинг marker', chat: { id: 123, type: 'private' }, from: { id: 123, is_bot: false },
   } }, { 'X-Telegram-Bot-Api-Secret-Token': cfg.telegramSecret })).status, 200);
+  f.deps.postCallback = postCallback;
   assert.equal((await f.refresh(tokens.refresh_token)).status, 200);
   assert.equal((await f.refresh(tokens.refresh_token)).status, 400);
   assert.equal((await f.post('/tasks/deliver', { event_id: 'tg_1' }, { Authorization: 'Bearer test-task' })).status, 204);
