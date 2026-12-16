@@ -7,6 +7,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- Use the Cloud CLI's bundled Python to validate runtime settings when the build image has no `python3` on `PATH`.
+
 ## [0.1.1] - 2026-12-16
 
 ### Changed

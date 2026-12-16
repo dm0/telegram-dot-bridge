@@ -38,12 +38,19 @@ done
 [[ -f $RELEASE_SOURCE/.gcloudignore ]] || fail 'Application must define its .gcloudignore before release.'
 if [[ -n ${RELEASE_ENV_FILE:-} ]]; then
   [[ $RELEASE_ENV_FILE =~ ^deploy/[A-Za-z0-9._-]+\.json$ && -f $RELEASE_ENV_FILE ]] || fail 'Runtime JSON configuration is missing.'
-  python3 ci/validate-env.py "$RELEASE_ENV_FILE" "$RELEASE_PROJECT" "$RELEASE_REGION"
+  # The slim Cloud CLI image can bundle Python without adding it to PATH.
+  if ! release_python=$(command -v python3); then
+    release_python=$(gcloud info --format='value(basic.python_location)') || fail 'Could not locate the Cloud CLI Python interpreter.'
+  fi
+  [[ -n $release_python && -x $release_python ]] || fail 'Runtime JSON validation requires a Python interpreter.'
 else
   printf '%s\n' 'No runtime JSON selected; preserving existing runtime variables. Configure the function before enabling OAuth or Telegram.'
 fi
 
 if [[ $mode == validate ]]; then
+  if [[ -n ${RELEASE_ENV_FILE:-} ]]; then
+    "$release_python" ci/validate-env.py "$RELEASE_ENV_FILE" "$RELEASE_PROJECT" "$RELEASE_REGION"
+  fi
   printf 'Validated release %s at %s.\n' "$RELEASE_TAG" "$RELEASE_COMMIT"
   exit 0
 fi
@@ -55,7 +62,7 @@ release_env_args=()
 if [[ -n ${RELEASE_ENV_FILE:-} ]]; then
   release_env_flags=$(mktemp)
   trap 'rm -f -- "$release_env_flags"' EXIT
-  python3 ci/validate-env.py "$RELEASE_ENV_FILE" "$RELEASE_PROJECT" "$RELEASE_REGION" "$release_env_flags"
+  "$release_python" ci/validate-env.py "$RELEASE_ENV_FILE" "$RELEASE_PROJECT" "$RELEASE_REGION" "$release_env_flags"
   release_env_args=("--flags-file=$release_env_flags")
 fi
 
