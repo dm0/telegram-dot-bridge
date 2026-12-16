@@ -66,6 +66,23 @@ if [[ -n ${RELEASE_ENV_FILE:-} ]]; then
   release_env_args=("--flags-file=$release_env_flags")
 fi
 
+# An existing bridge requires the owner ID before switching traffic. Keep
+# first-time bootstrap possible and only request the single non-secret field.
+release_admin_id=''
+if [[ -n ${RELEASE_ENV_FILE:-} ]]; then
+  release_admin_id=$("$release_python" -c 'import json, sys; print(json.load(open(sys.argv[1])).get("TELEGRAM_ADMIN_USER_ID", ""))' "$RELEASE_ENV_FILE")
+fi
+if [[ -z $release_admin_id ]]; then
+  if release_admin_id=$(gcloud functions describe "$RELEASE_FUNCTION" \
+    --quiet --verbosity=error --project="$RELEASE_PROJECT" --region="$RELEASE_REGION" --gen2 \
+    --format='value(serviceConfig.environmentVariables.TELEGRAM_ADMIN_USER_ID)' 2>&1); then
+    [[ $release_admin_id =~ ^[1-9][0-9]{0,15}$ ]] && (( release_admin_id < 4503599627370496 )) ||
+      fail 'Set a valid TELEGRAM_ADMIN_USER_ID on the existing function before retrying this release.'
+  elif [[ $release_admin_id != *'status=[404]'* ]]; then
+    fail 'Could not verify TELEGRAM_ADMIN_USER_ID on the existing function.'
+  fi
+fi
+
 # Invocation IAM and credential values are managed manually on the function.
 # Google label values cannot contain dots, so record v1.2.3 as v1-2-3.
 gcloud functions deploy "$RELEASE_FUNCTION" \

@@ -64,6 +64,9 @@ class ReleasePipelineTest(unittest.TestCase):
             "        Path(os.environ['TEST_FLAGS_RECORD']).write_text(json.dumps(flags))\n"
             "with open(os.environ['TEST_GCLOUD_RECORD'], 'a') as f:\n"
             "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "if sys.argv[1:3] == ['functions', 'describe']:\n"
+            "    print(os.environ.get('TEST_DESCRIBE_OUTPUT', '123'))\n"
+            "    sys.exit(int(os.environ.get('TEST_DESCRIBE_EXIT', '0')))\n"
             "sys.exit(int(os.environ.get('TEST_GCLOUD_EXIT', '0')))\n"
         )
         fake_gcloud.chmod(0o755)
@@ -247,9 +250,12 @@ class ReleasePipelineTest(unittest.TestCase):
     def test_bootstrap_deploy_needs_no_runtime_file_or_credentials(self):
         self.values['_RUNTIME_ENV_FILE'] = ''
         self.runtime_file.unlink()
+        self.process_env.update(TEST_DESCRIBE_OUTPUT='ResponseError: status=[404]', TEST_DESCRIBE_EXIT='1')
         step, result = self.run_pipeline()
         self.assertEqual(step, 'complete', result.stderr)
-        args = json.loads(self.record.read_text().splitlines()[0])
+        calls = [json.loads(line) for line in self.record.read_text().splitlines()]
+        self.assertEqual([call[:2] for call in calls], [['functions', 'describe'], ['functions', 'deploy']])
+        args = calls[1]
         self.assertFalse(any(arg.startswith(('--flags-file', '--env-vars', '--set-env', '--clear-env', '--update-env', '--remove-env')) or 'secrets' in arg for arg in args))
         self.assertFalse(self.flags_record.exists())
 
@@ -262,6 +268,25 @@ class ReleasePipelineTest(unittest.TestCase):
         self.assertEqual(json.loads(self.flags_record.read_text()), {
             '--update-env-vars': {'PUBLIC_URL': 'https://dm0-telegram-aidot-bridge.cloud.run'},
         })
+
+    def test_existing_bridge_requires_admin_id_before_deploy(self):
+        for output, exit_code, message in [
+            ('', '0', 'Set a valid TELEGRAM_ADMIN_USER_ID'),
+            ('4503599627370496', '0', 'Set a valid TELEGRAM_ADMIN_USER_ID'),
+            ('permission denied: credential-marker', '1', 'Could not verify TELEGRAM_ADMIN_USER_ID'),
+        ]:
+            with self.subTest(output=output):
+                self.record.unlink(missing_ok=True)
+                self.runtime_settings.pop('TELEGRAM_ADMIN_USER_ID', None)
+                self.runtime_file.write_text(json.dumps(self.runtime_settings))
+                self.process_env.update(TEST_DESCRIBE_OUTPUT=output, TEST_DESCRIBE_EXIT=exit_code)
+                step, result = self.run_pipeline()
+                self.assertEqual(step, 'deploy-function')
+                self.assertIn(message, result.stderr)
+                self.assertNotIn('credential-marker', result.stdout + result.stderr)
+                calls = [json.loads(line) for line in self.record.read_text().splitlines()]
+                self.assertEqual([call[:2] for call in calls], [['functions', 'describe']])
+                self.assertIn('--format=value(serviceConfig.environmentVariables.TELEGRAM_ADMIN_USER_ID)', calls[0])
 
     def test_explicit_missing_runtime_file_fails_instead_of_silent_bootstrap(self):
         self.runtime_file.unlink()
