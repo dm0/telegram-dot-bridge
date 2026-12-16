@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-16
+
 ### Changed
 
 - Default to the Cloud Run project, region and deterministic URL, and use the documented names for the Cloud Tasks queue and task caller. Explicit runtime settings override these defaults.
@@ -71,7 +73,8 @@ flow still require deployment configuration and acceptance testing.
 - Deployment output is restricted to the function URL to avoid printing manually
   configured runtime credentials in Cloud Build logs.
 
-[Unreleased]: https://github.com/dm0/telegram-dot-bridge/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/dm0/telegram-dot-bridge/compare/v0.1.4...HEAD
+[0.1.4]: https://github.com/dm0/telegram-dot-bridge/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/dm0/telegram-dot-bridge/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/dm0/telegram-dot-bridge/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/dm0/telegram-dot-bridge/compare/v0.1.0...v0.1.1
