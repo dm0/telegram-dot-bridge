@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-16
+
 ### Added
 
 - Open group access management from the owner's Telegram command menu with a chat-scoped setup script.
@@ -137,7 +139,8 @@ flow still require deployment configuration and acceptance testing.
 - Deployment output is restricted to the function URL to avoid printing manually
   configured runtime credentials in Cloud Build logs.
 
-[Unreleased]: https://github.com/dm0/telegram-dot-bridge/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/dm0/telegram-dot-bridge/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/dm0/telegram-dot-bridge/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/dm0/telegram-dot-bridge/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/dm0/telegram-dot-bridge/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/dm0/telegram-dot-bridge/compare/v0.3.0...v0.4.0
