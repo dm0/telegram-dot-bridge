@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-16
+
 ### Fixed
 
 - Use the Cloud CLI's bundled Python to validate runtime settings when the build image has no `python3` on `PATH`.
@@ -55,6 +57,7 @@ flow still require deployment configuration and acceptance testing.
 - Deployment output is restricted to the function URL to avoid printing manually
   configured runtime credentials in Cloud Build logs.
 
-[Unreleased]: https://github.com/dm0/telegram-dot-bridge/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/dm0/telegram-dot-bridge/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/dm0/telegram-dot-bridge/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/dm0/telegram-dot-bridge/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/dm0/telegram-dot-bridge/releases/tag/v0.1.0
