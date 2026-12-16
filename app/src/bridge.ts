@@ -36,7 +36,7 @@ export function createApp(config: Config, deps: Dependencies) {
   });
   app.use(express.json({ limit: '256kb', strict: true }));
   deps.mountOAuth?.(app);
-  app.get('/healthz', (_req, res) => res.json({ ok: true }));
+  app.get(['/health', '/healthz'], (_req, res) => res.json({ ok: true }));
   for (const path of ['/.well-known/oauth-protected-resource', '/.well-known/oauth-protected-resource/mcp']) {
     app.get(path, (_req, res) => res.set('Access-Control-Allow-Origin', '*').json({
       resource: `${config.publicUrl}/mcp`, authorization_servers: [config.publicUrl],

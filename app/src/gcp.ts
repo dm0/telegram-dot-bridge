@@ -10,33 +10,51 @@ import { oauthServer } from './auth/server.js';
 import { registeredClients } from './auth/clients.js';
 import type { Config, Dependencies, Store } from './model.js';
 
-export const required = (name: string) => {
-  // Operator-managed runtime variables. No Secret Manager API lookup is needed.
+export class RuntimeConfigurationError extends Error {
+  constructor(readonly setting: string, readonly reason: 'missing' | 'invalid') {
+    super(`Runtime setting ${setting} is ${reason}`);
+  }
+}
+
+function required(name: string) {
   const value = process.env[name];
-  if (!value) throw new Error(`Missing setting ${name}`);
-  return value;
-};
-function httpsUrl(name: string) {
-  const value = required(name);
-  const url = new URL(value);
-  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) throw new Error('Invalid HTTPS configuration');
+  if (!value?.trim()) throw new RuntimeConfigurationError(name, 'missing');
   return value;
 }
+
+function publicOrigin() {
+  const value = required('PUBLIC_URL').replace(/\/$/, '');
+  const url = URL.parse(value);
+  if (!url || url.protocol !== 'https:' || url.origin !== value) {
+    throw new RuntimeConfigurationError('PUBLIC_URL', 'invalid');
+  }
+  return value;
+}
+
+function oauthClientsFromEnv() {
+  try {
+    return registeredClients(JSON.parse(process.env.MCP_OAUTH_CLIENTS ?? '[]'));
+  } catch {
+    throw new RuntimeConfigurationError('MCP_OAUTH_CLIENTS', 'invalid');
+  }
+}
 export function readConfig(): Config {
-  const publicUrl = httpsUrl('PUBLIC_URL').replace(/\/$/, '');
-  if (new URL(publicUrl).origin !== publicUrl) throw new Error('PUBLIC_URL must be a canonical HTTPS origin for OAuth discovery');
+  const publicUrl = publicOrigin();
   const allowedUser = required('ALLOWED_TELEGRAM_USER_ID');
   const allowedChat = required('ALLOWED_TELEGRAM_CHAT_ID');
   const telegramSecret = required('TELEGRAM_WEBHOOK_SECRET');
-  const callbackHosts = required('CALLBACK_ALLOWED_HOSTS').split(',').map(x => x.trim());
-  if (![allowedUser, allowedChat].every(id => /^[1-9][0-9]*$/.test(id)) ||
-      !/^[A-Za-z0-9_-]{32,256}$/.test(telegramSecret) ||
-      !callbackHosts.length || callbackHosts.some(host => !/^[a-z0-9.-]+$/.test(host) || !host.includes('.') || host.includes('..'))) throw new Error('Invalid allowlist or webhook secret');
+  const callbackHosts = required('CALLBACK_ALLOWED_HOSTS').split(',').map(host => host.trim());
+  if (!/^[1-9][0-9]*$/.test(allowedUser)) throw new RuntimeConfigurationError('ALLOWED_TELEGRAM_USER_ID', 'invalid');
+  if (!/^[1-9][0-9]*$/.test(allowedChat)) throw new RuntimeConfigurationError('ALLOWED_TELEGRAM_CHAT_ID', 'invalid');
+  if (!/^[A-Za-z0-9_-]{32,256}$/.test(telegramSecret)) throw new RuntimeConfigurationError('TELEGRAM_WEBHOOK_SECRET', 'invalid');
+  if (callbackHosts.some(host => !/^[a-z0-9.-]+$/.test(host) || !host.includes('.') || host.includes('..'))) {
+    throw new RuntimeConfigurationError('CALLBACK_ALLOWED_HOSTS', 'invalid');
+  }
   return {
     publicUrl, allowedUser, allowedChat, telegramSecret, callbackHosts,
     allowedSubject: required('ALLOWED_IDENTITY_UID'), identityProject: required('IDENTITY_PLATFORM_PROJECT_ID'),
     identityApiKey: required('IDENTITY_PLATFORM_API_KEY'),
-    oauthClients: registeredClients(JSON.parse(process.env.MCP_OAUTH_CLIENTS ?? '[]')),
+    oauthClients: oauthClientsFromEnv(),
     origins: (process.env.MCP_ALLOWED_ORIGINS ?? 'https://chatgpt.com').split(','),
   };
 }
@@ -69,9 +87,9 @@ export function productionDependencies(config: Config): Dependencies {
   const taskCaller = required('TASK_CALLER_SERVICE_ACCOUNT');
   const kmsKey = required('SUBSCRIPTION_KMS_KEY');
   const botToken = required('TELEGRAM_BOT_TOKEN');
-  if (!/^\d+:[A-Za-z0-9_-]+$/.test(botToken)) throw new Error('Invalid Telegram token configuration');
+  if (!/^\d+:[A-Za-z0-9_-]+$/.test(botToken)) throw new RuntimeConfigurationError('TELEGRAM_BOT_TOKEN', 'invalid');
   const collection = process.env.STATE_COLLECTION ?? 'telegram_dot_bridge';
-  if (!/^[a-zA-Z0-9_-]+$/.test(collection)) throw new Error('Invalid collection');
+  if (!/^[a-zA-Z0-9_-]+$/.test(collection)) throw new RuntimeConfigurationError('STATE_COLLECTION', 'invalid');
   const db = new Firestore({ projectId: project, databaseId: process.env.FIRESTORE_DATABASE ?? '(default)' });
   const tasks = new CloudTasksClient();
   const kms = new KeyManagementServiceClient();
@@ -90,7 +108,7 @@ export function productionDependencies(config: Config): Dependencies {
       return Buffer.from(response.plaintext as Uint8Array).toString();
     },
   };
-  if (process.env.FIREBASE_AUTH_EMULATOR_HOST) throw new Error('Identity emulator is not permitted in production');
+  if (process.env.FIREBASE_AUTH_EMULATOR_HOST) throw new RuntimeConfigurationError('FIREBASE_AUTH_EMULATOR_HOST', 'invalid');
   const firebase = getApps().find(app => app.name === 'bridge-identity') ?? initializeApp({ projectId: config.identityProject }, 'bridge-identity');
   const oauth = oauthServer(config, { store: state, sealer, now: Date.now, identity: googleIdentity(config, getAuth(firebase)) });
   return {

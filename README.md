@@ -21,7 +21,7 @@ Google sign-in через Identity Platform → проверка ID token сер
 
 | Endpoint | Назначение |
 | --- | --- |
-| `GET /healthz` | Liveness; не подтверждает доступ к облачным ресурсам |
+| `GET /health` | Проверяет, что функция отвечает |
 | `POST /telegram/webhook` | Telegram, с проверкой webhook secret и двух ID |
 | `POST /mcp` | JSON-RPC, только авторизованный OAuth subject |
 | `GET /.well-known/oauth-protected-resource` | Discovery OAuth resource server |
@@ -376,7 +376,7 @@ Secret Manager API и роль `secretmanager.secretAccessor` для них не
 Не добавляйте значения в Git, команды shell или логи; HTTP debug logging/tracing
 для запросов с credentials должен быть выключен.
 
-Первый закрытый релиз можно развернуть до ввода этих трёх значений: `/healthz`
+Первый закрытый релиз можно развернуть до ввода этих трёх значений: `/health`
 работает, а рабочие маршруты возвращают 503 до полной настройки. Затем вручную
 сохраните runtime variables в функции и переходите к OAuth/webhook-проверкам.
 При отсутствии обязательного значения приложение не обрабатывает сообщения.
@@ -385,7 +385,7 @@ Secret Manager API и роль `secretmanager.secretAccessor` для них не
 runtime variables, а у новой функции позволяет получить URL до настройки OAuth.
 Это значение по умолчанию в `cloudbuild.yaml`. Если раньше задали путь вручную в
 substitutions триггера, очистите его перед первым запуском. Рабочие маршруты будут
-возвращать 503, пока обязательные переменные не настроены; `/healthz` работает.
+возвращать 503, пока обязательные переменные не настроены; `/health` работает.
 
 Далее можно задать все runtime variables вручную в функции, оставив
 `_RUNTIME_ENV_FILE` пустым, либо управлять несекретными настройками из Git:
@@ -587,7 +587,7 @@ Python-тесты читают настоящий `cloudbuild.yaml` и испо�
 проверяет независимость от памяти экземпляра, но не заменяет тест Firestore в GCP.
 
 `npm start` запускает Functions Framework на порту 3000. Без облачной конфигурации
-`/healthz` отвечает 200, остальные рабочие маршруты — 503. Тестовые адаптеры не
+`/health` отвечает 200, остальные рабочие маршруты — 503. Тестовые адаптеры не
 включаются переменной окружения: production всегда использует OAuth, Firestore,
 KMS и Cloud Tasks. Identity Platform SDK в тестах подменён; настоящая проверка Google
 подписи/отзыва, IAM, Cloud Build, OAuth login/refresh и «пинг → ответ»

@@ -9,6 +9,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- Serve the liveness check at `/health` to avoid reserved Cloud Run paths.
+- Log the name of a missing or invalid runtime variable without exposing its value.
+
 - Add Cloud Resource Manager and Service Usage APIs to project setup before
   project inspection, and document retrying a failed release build after enabling
   a disabled API without changing its published tag.
