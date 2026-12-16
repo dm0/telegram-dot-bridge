@@ -21,6 +21,33 @@ const eventKey = (id: string) => {
 const toolResult = (result: unknown) => ({ content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result });
 const idSchema = { type: 'string', pattern: '^tg_[0-9]+$' };
 const subscriptionId = (owner: string, url: string, chat: string) => `sub_${hash(JSON.stringify([owner, url, EVENT, { chat_id: chat }]))}`;
+const diagnosticMethods = new Set([
+  'initialize', 'notifications/initialized', 'tools/list',
+  'events/list', 'events/subscribe', 'events/unsubscribe',
+]);
+
+class CallbackDestinationFault extends Fault {
+  readonly hostname?: string;
+
+  constructor(raw: string) {
+    super(-32602, 'Callback destination not allowed');
+    const host = URL.parse(raw)?.hostname;
+    if (host && /^(?:[a-z0-9.-]{1,253}|\[[0-9a-f:.]+\])$/i.test(host)) this.hostname = host;
+  }
+}
+
+function logMcpResult(method: string | undefined, fault?: Fault) {
+  if (!method || !diagnosticMethods.has(method)) return;
+  let result = 'ok';
+  if (fault instanceof CallbackDestinationFault) result = 'callback_destination_rejected';
+  else if (method === 'events/subscribe' && fault?.code === -32015) result = 'callback_verification_failed';
+  else if (fault?.code === -32603) result = 'internal_error';
+  else if (fault) result = method === 'events/subscribe' ? 'subscription_rejected' : 'rpc_error';
+  console.info(JSON.stringify({
+    code: 'BRIDGE_MCP_RESULT', method, result, rpcCode: fault?.code,
+    callbackHost: fault instanceof CallbackDestinationFault ? fault.hostname : undefined,
+  }));
+}
 
 export function createApp(config: Config, deps: Dependencies) {
   const app = express();
@@ -66,7 +93,7 @@ export function createApp(config: Config, deps: Dependencies) {
     const delivery = object(params.delivery);
     exact(delivery, ['mode', 'url', 'secret']);
     if (delivery.mode !== 'webhook' || typeof delivery.url !== 'string' || typeof delivery.secret !== 'string') throw new Fault(-32602, 'Invalid delivery');
-    try { callbackUrl(delivery.url, config.callbackHosts); } catch { throw new Fault(-32602, 'Callback destination not allowed'); }
+    try { callbackUrl(delivery.url, config.callbackHosts); } catch { throw new CallbackDestinationFault(delivery.url); }
     const encoded = delivery.secret.slice(6);
     if (!delivery.secret.startsWith('whsec_') || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded) ||
         Buffer.from(encoded, 'base64').toString('base64').replace(/=+$/, '') !== encoded.replace(/=+$/, '') ||
@@ -217,17 +244,22 @@ export function createApp(config: Config, deps: Dependencies) {
     const responses = [];
     for (const request of requests) {
       let id: string | number | null = null;
+      let method: string | undefined;
       try {
         const body = object(request);
+        if (typeof body.method === 'string') method = body.method;
         if (body.jsonrpc !== '2.0' || typeof body.method !== 'string' || (body.id !== undefined && typeof body.id !== 'string' && typeof body.id !== 'number')) throw new Fault(-32600, 'Invalid request');
         if (body.id === undefined) {
           if (!['notifications/initialized', 'notifications/cancelled'].includes(body.method)) throw new Fault(-32600, 'Requests require an ID');
+          logMcpResult(method);
           continue;
         }
         id = body.id;
         responses.push({ jsonrpc: '2.0', id, result: await rpc(body.method, body.params === undefined ? {} : object(body.params), principal) });
+        logMcpResult(method);
       } catch (error) {
         const fault = error instanceof Fault ? error : new Fault(-32603, 'Internal error');
+        logMcpResult(method, fault);
         responses.push({ jsonrpc: '2.0', id, error: { code: fault.code, message: fault.message, ...(fault.reason ? { data: { reason: fault.reason } } : {}) } });
       }
     }

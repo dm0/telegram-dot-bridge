@@ -351,6 +351,22 @@ JSON в необязательной env variable `MCP_OAUTH_CLIENTS`, напр�
 Даже разрешённый hostname проверяется через DNS при каждом соединении: private,
 loopback, link-local и другие non-public IP запрещены; редиректы не выполняются.
 
+Если ChatGPT показывает общую ошибку подписки, в Logs Explorer можно отфильтровать
+результаты вызовов MCP для нужного сервиса.
+
+```text
+resource.type="cloud_run_revision"
+resource.labels.service_name="telegram-dot-bridge"
+jsonPayload.code="BRIDGE_MCP_RESULT"
+```
+
+`events/list` с результатом `ok` означает, что клиент обнаружил события.
+`events/subscribe` с `callback_destination_rejected` означает отказ при проверке
+адреса. Поле `callbackHost`, когда доступно, содержит только имя хоста.
+`callback_verification_failed` означает, что адрес прошёл начальную проверку,
+но отправка или проверка challenge завершилась ошибкой. `rpcCode` содержит
+код JSON-RPC, даже если в журнале HTTP-запросов виден статус 200.
+
 ## Переменные окружения функции
 
 Три значения задаются вручную как обычные **runtime environment variables** в

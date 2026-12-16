@@ -142,6 +142,34 @@ test('callback challenge failure never activates subscription', async () => {
   assert.equal(await f.store.get('subscription'), undefined);
 });
 
+test('MCP diagnostics distinguish event discovery and subscription failures without logging request data', async t => {
+  const logger = t.mock.method(console, 'info', (_line: string) => undefined);
+  const f = await fixture();
+  const delivery = {
+    mode: 'webhook', url: 'https://callback.example/dot', secret: f.signingKey,
+  };
+  const params = { name: 'telegram.message.received', arguments: { chat_id: '123' }, delivery };
+  const rejectedUrl = 'https://private-user:private-password@blocked.example:8443/private-path?key=private-query#private-fragment';
+  const rejectedParams = { ...params, delivery: { ...delivery, url: rejectedUrl } };
+  assert.equal((await f.post('/mcp', { jsonrpc: '2.0', id: 1, method: 'events/subscribe', params: rejectedParams })).status, 401);
+  assert.equal((await f.rpc('events/list')).result.events.length, 1);
+  assert.equal((await f.rpc('events/subscribe', { ...params, name: 'private-event' })).error.code, -32602);
+  assert.equal((await f.rpc('events/subscribe', rejectedParams)).error.code, -32602);
+  assert.equal((await f.rpc('events/subscribe', { ...params, delivery: { ...delivery, url: 'private-malformed-url' } })).error.code, -32602);
+  f.deps.postCallback = async () => { throw new Error('private-callback-error'); };
+  assert.equal((await f.subscribe()).error.code, -32015);
+  assert.equal((await f.rpc('private-method-name')).error.code, -32601);
+  const logs = logger.mock.calls.map(call => JSON.parse(call.arguments[0]));
+  const code = 'BRIDGE_MCP_RESULT';
+  assert.deepEqual(logs, [
+    { code, method: 'events/list', result: 'ok' },
+    { code, method: 'events/subscribe', result: 'subscription_rejected', rpcCode: -32602 },
+    { code, method: 'events/subscribe', result: 'callback_destination_rejected', rpcCode: -32602, callbackHost: 'blocked.example' },
+    { code, method: 'events/subscribe', result: 'callback_destination_rejected', rpcCode: -32602 },
+    { code, method: 'events/subscribe', result: 'callback_verification_failed', rpcCode: -32015 },
+  ]);
+});
+
 test('idempotent refresh, single callback and unsubscribe stop queued delivery', async () => {
   const f = await fixture();
   const first = (await f.subscribe()).result;

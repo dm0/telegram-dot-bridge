@@ -7,6 +7,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- Log MCP discovery and subscription outcomes by method, distinguishing callback destination rejection from verification failure. Rejected destinations contribute only their parsed hostname when available.
+
 ### Changed
 
 - Expire OAuth grants after 30 days of inactivity. Authenticated MCP requests and successful token refreshes extend the inactivity deadline.
