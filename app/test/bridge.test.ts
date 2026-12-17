@@ -927,14 +927,20 @@ test('owner access commands enroll, revoke and disable without forwarding admini
   await f.telegram(update(++id, { text: undefined, users_shared: { request_id: userPicker.request_id, users: [{ user_id: 456 }] } }));
   assert.deepEqual((await state())?.groups[0]?.userIds, ['123']);
   await access(confirmation()!);
+  async function selectSecondUser() {
+    await access(`/access add-user ${second}`);
+    const request_id = selection().request_users.request_id;
+    await f.telegram(update(++id, { text: undefined, users_shared: { request_id, users: [{ user_id: 678 }] } }));
+    await access(confirmation()!);
+  }
   await access(`/access add-user ${second} 678`);
-  await access(confirmation()!);
+  assert.deepEqual((await state())?.groups[1]?.userIds, ['123']);
+  await selectSecondUser();
   await access(`/access users ${second}`);
   assert.match(f.adminReplies.at(-1)!.text, /678/);
   assert.doesNotMatch(f.adminReplies.at(-1)!.text, /456/);
   assert.deepEqual((await state())?.groups.map(group => group.userIds), [['123', '456'], ['123', '678']]);
-  await access(`/access add-user ${second} 678`);
-  await access(confirmation()!);
+  await selectSecondUser();
   assert.equal(f.adminReplies.at(-1)!.text, 'Изменений нет.');
   assert.equal(f.deliveries.length, 0);
   assert.deepEqual((await schema()).result, originalSchema);
@@ -998,9 +1004,13 @@ test('admin confirmation and previews stay in the confirmed private topic', asyn
 });
 
 test('inline access menu is scoped to the owner and topic, with one-time changes', async () => {
-  const second = { ...family, chatId: '-1009876543210123', userIds: ['678'] };
+  const second = { ...family, chatId: '-1009876543210123', userIds: ['678', '998'] };
   const third = '-1005555555555';
-  const f = await fixture(config, [family, second]);
+  const f = await fixture(config, [{ ...family, userIds: ['123', ...family.userIds] }, second]);
+  f.deps.getGroupMemberProfile = async (chat, member) => {
+    if (chat === family.chatId && member === '456') return { first_name: 'Старый', username: 'known_user' };
+    if (member === '457') throw new Error('lookup timed out');
+  };
   f.deps.privateTopicsEnabled = async () => true;
   f.deps.getGroupTitle = async chatId => chatId === family.chatId ? 'Семья' : undefined;
   f.deps.verifyGroup = async chatId => chatId === third
@@ -1039,7 +1049,18 @@ test('inline access menu is scoped to the owner and topic, with one-time changes
   assert.equal(f.adminReplies.at(-1)!.threadId, 71);
   assert.ok(f.acknowledged.includes(latestAck));
   await press(key('Пользователи'));
-  assert.match(f.adminReplies.at(-1)!.text, /456\n457/);
+  assert.match(f.adminReplies.at(-1)!.text, /Старый @known_user \(ID 456\)/);
+  assert.match(f.adminReplies.at(-1)!.text, /ID 457/);
+  const rows = () => f.adminReplies.at(-1)!.markup!.inline_keyboard as
+    { text: string; url?: string; callback_data?: string }[][];
+  assert.deepEqual(rows()[0], [{ text: 'ID 123', url: 'tg://user?id=123' }]);
+  assert.equal(rows()[1]?.[0]?.url, 'https://t.me/known_user');
+  assert.equal(rows()[1]?.[1]?.text, 'Убрать доступ');
+  assert.equal(rows()[2]?.[0]?.url, 'tg://user?id=457');
+  await update({ text: `/access revoke-user ${family.chatId} 123` });
+  assert.deepEqual((await state())?.groups[0]!.userIds, ['123', '456', '457']);
+  await openGroup(`Семья (${family.chatId})`);
+  await press(key('Пользователи'));
   await press(key('Назад'));
   await press(key('Назад'));
   await press(key(second.chatId));
@@ -1050,6 +1071,8 @@ test('inline access menu is scoped to the owner and topic, with one-time changes
   await openGroup(`Семья (${family.chatId})`);
   await press(key('Добавить пользователя'));
   const markup = f.adminReplies.at(-1)!.markup!.keyboard as Record<string, any>[][];
+  assert.equal(markup[0]![0]!.request_users.request_name, true);
+  assert.equal(markup[0]![0]!.request_users.request_username, true);
   await update({ text: undefined, users_shared: {
     request_id: markup[0]![0]!.request_users.request_id, users: [{ user_id: 998 }],
   } });
@@ -1061,40 +1084,57 @@ test('inline access menu is scoped to the owner and topic, with one-time changes
   await press(confirm, 71, 123, { chat: { id: 456, type: 'private' } });
   await press(confirm.replace(/:\d+$/, ':99'));
   assert.equal(f.adminReplies.length, repliesBefore);
-  assert.deepEqual((await state())?.groups[0]!.userIds, ['456', '457']);
+  assert.deepEqual((await state())?.groups[0]!.userIds, ['123', '456', '457']);
   await press(cancel);
   const afterCancel = f.adminReplies.length;
   assert.match(f.adminReplies.at(-1)!.text, /отменено/);
   await press(confirm);
   assert.equal(f.adminReplies.length, afterCancel);
-  assert.deepEqual((await state())?.groups[0]!.userIds, ['456', '457']);
+  assert.deepEqual((await state())?.groups[0]!.userIds, ['123', '456', '457']);
 
   await openGroup(`Семья (${family.chatId})`);
   await press(key('Добавить пользователя'));
   const pick = f.adminReplies.at(-1)!.markup!.keyboard as Record<string, any>[][];
   await update({ text: undefined, users_shared: {
-    request_id: pick[0]![0]!.request_users.request_id, users: [{ user_id: 998 }],
+    request_id: pick[0]![0]!.request_users.request_id, users: [{ user_id: 998, first_name: 'Новая', last_name: 'Иванова', username: 'new_user' }],
   } });
   const freshConfirm = key('Подтвердить');
   await Promise.all([press(freshConfirm), press(freshConfirm)]);
-  assert.deepEqual((await state())?.groups[0]!.userIds, ['456', '457', '998']);
-  assert.deepEqual((await state())?.groups[1]!.userIds, ['678']);
+  assert.deepEqual((await state())?.groups[0]!.userIds, ['123', '456', '457', '998']);
+  assert.deepEqual((await state())?.groups[0]!.userProfiles?.['998'],
+    { first_name: 'Новая', last_name: 'Иванова', username: 'new_user' });
+  assert.deepEqual((await state())?.groups[1]!.userIds, ['678', '998']);
 
   await openGroup(`Семья (${family.chatId})`);
-  await press(key('Убрать пользователя'));
-  assert.deepEqual(buttons().map(item => item.text), ['456', '457', '998', 'Назад']);
-  await press(key('998'));
-  assert.match(f.adminReplies.at(-1)!.text, /998/);
+  await press(key('Пользователи'));
+  const removeNew = () => rows().find(row => row[0]?.url === 'https://t.me/new_user')![1]!.callback_data!;
+  await press(removeNew());
+  assert.match(f.adminReplies.at(-1)!.text, /Новая Иванова @new_user.*998/);
+  assert.match(f.adminReplies.at(-1)!.text, /Семья/);
   const expired = key('Подтвердить');
   f.advance(5 * 60_000 + 1);
   await press(expired);
   assert.ok((await state())?.groups[0]!.userIds.includes('998'));
 
   await openGroup(`Семья (${family.chatId})`);
-  await press(key('Убрать пользователя'));
-  await press(key('998'));
-  await press(key('Подтвердить'));
-  assert.deepEqual((await state())?.groups[0]!.userIds, ['456', '457']);
+  await press(key('Пользователи'));
+  await press(removeNew());
+  const revoke = key('Подтвердить');
+  await press(key('Отмена'));
+  await press(revoke);
+  assert.ok((await state())?.groups[0]!.userIds.includes('998'));
+  await openGroup(`Семья (${family.chatId})`);
+  await press(key('Пользователи'));
+  await press(removeNew());
+  const revokeNow = key('Подтвердить');
+  await press(revokeNow);
+  await press(revokeNow);
+  assert.deepEqual((await state())?.groups[0]!.userIds, ['123', '456', '457']);
+  assert.equal((await state())?.groups[0]!.userProfiles?.['998'], undefined);
+  assert.deepEqual((await state())?.groups[1]!.userIds, ['678', '998']);
+  assert.match(f.adminReplies.at(-1)!.text, /Доступ через мост отозван/);
+  assert.match(f.adminReplies.at(-1)!.text, /Семья/);
+  assert.doesNotMatch(f.adminReplies.at(-1)!.text, /998/);
 
   await update({ text: '/access' });
   await press(key('Добавить группу'));
@@ -1133,12 +1173,12 @@ test('inline access menu paginates groups and member selection', async () => {
   assert.equal(buttons().some(item => item.text === '-1009'), false);
   await press('Следующая →');
   await press('-1009');
-  await press('Убрать пользователя');
-  assert.equal(buttons().some(item => item.text === '109'), false);
+  await press('Пользователи');
+  assert.equal(buttons().some(item => item.text === 'ID 109'), false);
   await press('Следующая →');
-  assert.equal(buttons().some(item => item.text === '109'), true);
+  assert.equal(buttons().some(item => item.text === 'ID 109'), true);
   await press('← Предыдущая');
-  assert.equal(buttons().some(item => item.text === '100'), true);
+  assert.equal(buttons().some(item => item.text === 'ID 100'), true);
 });
 
 test('owner discovers exact private topics, then subscribes and replies without replaying the probe', async () => {
@@ -1746,4 +1786,31 @@ test('unavailable reply references omit the hint and never expose their text', a
   const read = (await f.rpc('tools/call', { name: 'get_message', arguments: { event_id: 'tg_1924' } })).result;
   assert.equal(read.structuredContent.reply_context, undefined);
   assert.doesNotMatch(JSON.stringify(read), /скрытый кедр/);
+});
+
+test('legacy add-by-ID buttons and pending confirmations cannot enroll users or remove the owner', async () => {
+  const group = { ...family, userIds: ['123', '456'] };
+  const f = await fixture(config, [group]);
+  const webhook = (id: number, text: string) => f.telegram({ ...f.update(id), message: { ...f.update(id).message, text } });
+  const expiresAt = f.deps.now() + 60_000;
+  const owner = { owner: '123', privateChat: '123', threadId: null };
+  await f.store.change('telegram-menu:00112233445566778899aabb', () => ({
+    value: { ...owner, expiresAt, revision: 0, actions: [['add-user', group.chatId, '987']] }, result: undefined,
+  }));
+  await f.telegram({ update_id: 2701, callback_query: {
+    id: 'legacy-add', from: { id: 123, is_bot: false }, data: 'access:00112233445566778899aabb:0',
+    message: { ...f.update(2701).message, from: { id: 9000, is_bot: true } },
+  } });
+  const state = () => f.store.get<GroupAccess>('telegram-group-access');
+  assert.equal((await state())?.flow, undefined);
+  const token = '00112233445566778899aabbccddeeff';
+  for (const [updateId, action, userId] of [[2702, 'add-user', '987'], [2703, 'revoke-user', '123']] as const) {
+    await f.store.change<GroupAccess, void>('telegram-group-access', current => ({
+      value: { ...current!, flow: { ...owner, expiresAt, kind: 'confirm', token, change: { action, groupId: group.chatId, userId } } },
+      result: undefined,
+    }));
+    await webhook(updateId, `/access confirm ${token}`);
+    assert.match(f.adminReplies.at(-1)!.text, /недоступна/);
+    assert.deepEqual((await state())?.groups[0]?.userIds, ['123', '456']);
+  }
 });

@@ -7,6 +7,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-17
+
+### Changed
+
+- Choose new group members through Telegram’s picker. Display names and profile links when available, and confirm and apply access removal from the member list. Protect the owner from removal.
+
 ## [0.9.1] - 2026-12-16
 
 ### Fixed
@@ -173,7 +179,8 @@ flow still require deployment configuration and acceptance testing.
 - Deployment output is restricted to the function URL to avoid printing manually
   configured runtime credentials in Cloud Build logs.
 
-[Unreleased]: https://github.com/dm0/telegram-dot-bridge/compare/v0.9.1...HEAD
+[Unreleased]: https://github.com/dm0/telegram-dot-bridge/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/dm0/telegram-dot-bridge/compare/v0.9.1...v0.10.0
 [0.9.1]: https://github.com/dm0/telegram-dot-bridge/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/dm0/telegram-dot-bridge/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/dm0/telegram-dot-bridge/compare/v0.7.0...v0.8.0

@@ -1,5 +1,5 @@
 import { hash } from './security.js';
-import type { RouteContext, FamilyGroup, Message } from './model.js';
+import type { RouteContext, FamilyGroup, Message, TelegramProfile } from './model.js';
 
 export const EVENT_RETENTION = 86_400_000;
 export const FAMILY_HISTORY_LIMIT = 5;
@@ -31,6 +31,19 @@ export function privateTopicContext(input: Record<string, any>, chatId: string, 
 
 export function telegramId(value: unknown): string | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value !== 0 ? String(value) : undefined;
+}
+
+export function telegramProfile(value: unknown): TelegramProfile | undefined {
+  if (!value || typeof value !== 'object') return;
+  const data = value as Record<string, unknown>;
+  const namePart = (part: unknown) => typeof part === 'string'
+    ? part.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').trim().slice(0, 64) : '';
+  const first = namePart(data.first_name);
+  const last = namePart(data.last_name);
+  const username = typeof data.username === 'string' && /^[A-Za-z0-9_]{1,32}$/.test(data.username) ? data.username : '';
+  if (first || last || username) return {
+    ...(first ? { first_name: first } : {}), ...(last ? { last_name: last } : {}), ...(username ? { username } : {}),
+  };
 }
 
 export function familyContext(input: Record<string, any>, group: FamilyGroup, eventId: string, now: number): RouteContext | undefined {

@@ -157,3 +157,39 @@ test('subscribed Telegram sends pass the saved topic without reply parameters', 
     { chat_id: '-10012345', text: 'group topic', message_thread_id: 72, link_preview_options: { is_disabled: true } },
   ]);
 });
+
+test('member profile lookup uses the exact group and user and tolerates missing metadata', async () => {
+  const calls: unknown[] = [];
+  let member: Record<string, unknown> = { id: 456, first_name: 'Профиль\n', username: 'name_user' };
+  const telegram = telegramTransport({ adminUserId: '123' }, '9000:test-token', async (url, init) => {
+    assert.ok(String(url).endsWith('/getChatMember'));
+    assert.ok(init?.signal instanceof AbortSignal);
+    calls.push(JSON.parse(init?.body as string));
+    return Response.json({ ok: true, result: { status: 'member', user: member } });
+  });
+  assert.deepEqual(await telegram.getGroupMemberProfile!('-1001234', '456'), { first_name: 'Профиль', username: 'name_user' });
+  member = { id: 456, username: 'bad/path' };
+  assert.equal(await telegram.getGroupMemberProfile!('-1001234', '456'), undefined);
+  member = { id: 999, first_name: 'Чужой' };
+  assert.equal(await telegram.getGroupMemberProfile!('-1001234', '456'), undefined);
+  assert.deepEqual(calls, Array.from({ length: 3 }, () => ({ chat_id: '-1001234', user_id: 456 })));
+});
+
+test('a rejected profile link falls back to the visible names and working access buttons', async () => {
+  const copies: Record<string, any>[] = [];
+  const telegram = telegramTransport({ adminUserId: '123' }, '9000:test-token', async (url, init) => {
+    if (String(url).endsWith('/getMe')) {
+      return Response.json({ ok: true, result: { id: 9000, is_bot: true, has_topics_enabled: false } });
+    }
+    copies.push(JSON.parse(init?.body as string));
+    if (copies.length === 1) return Response.json({ ok: false, description: 'Bad Request: BUTTON_USER_INVALID' }, { status: 400 });
+    return Response.json({ ok: true, result: { message_id: 63 } });
+  });
+  const remove = { text: 'Убрать доступ', callback_data: 'access:00112233445566778899aabb:0' };
+  await telegram.sendAdmin!(7, 'Группа\nИмя (ID 456)', undefined, {
+    inline_keyboard: [[{ text: 'Имя', url: 'tg://user?id=456' }, remove]],
+  });
+  assert.equal(copies.length, 2);
+  assert.equal(copies[1]?.text, copies[0]?.text);
+  assert.deepEqual(copies[1]?.reply_markup, { inline_keyboard: [[remove]] });
+});

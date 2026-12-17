@@ -9,8 +9,12 @@ export interface Reply {
   state: 'sending' | 'sent' | 'unknown'; hash: string; startedAt: number;
   messageId?: number; text?: string; finishedAt?: number;
 }
+export interface TelegramProfile {
+  first_name?: string; last_name?: string; username?: string;
+}
 export interface FamilyGroup {
   chatId: string; userIds: string[]; botUsername: string; botId: string;
+  userProfiles?: Record<string, TelegramProfile>;
 }
 export interface RouteContext {
   timeline: string; routeKey: string;
@@ -50,6 +54,7 @@ export interface Dependencies {
   isPrivateFamilyChat?(chatId: string, threadId: number | null): Promise<boolean>;
   privateTopicsEnabled(): Promise<boolean>;
   verifyGroup?(chatId: string): Promise<Pick<FamilyGroup, 'botId' | 'botUsername'> | undefined>;
+  getGroupMemberProfile?(chatId: string, userId: string): Promise<TelegramProfile | undefined>;
   getGroupTitle?(chatId: string): Promise<string | undefined>;
   answerAdminCallback?(queryId: string): Promise<void>;
   sendAdmin?(messageId: number, text: string, threadId?: number, markup?: Record<string, unknown>): Promise<void>;

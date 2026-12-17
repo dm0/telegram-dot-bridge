@@ -1,17 +1,25 @@
-import { telegramId } from './family.js';
+import { telegramId, telegramProfile } from './family.js';
 import type { Config, Dependencies } from './model.js';
+
+class RejectedProfileLink extends Error {}
 
 export function telegramTransport(
   config: Pick<Config, 'adminUserId'>,
   botToken: string,
   fetchTelegram: typeof fetch = fetch,
-): Pick<Dependencies, 'isPrivateFamilyChat' | 'privateTopicsEnabled' | 'verifyGroup' | 'getGroupTitle' | 'answerAdminCallback' | 'sendAdmin' | 'sendTelegram' | 'sendSubscribedTelegram' | 'answerGuestProbe' | 'sendGroupProbe'> {
-  async function request(method: 'getMe' | 'getChat' | 'getChatMember' | 'sendMessage' | 'answerGuestQuery' | 'answerCallbackQuery', body: Record<string, unknown>) {
+): Pick<Dependencies, 'isPrivateFamilyChat' | 'privateTopicsEnabled' | 'verifyGroup' | 'getGroupTitle' | 'getGroupMemberProfile' | 'answerAdminCallback' | 'sendAdmin' | 'sendTelegram' | 'sendSubscribedTelegram' | 'answerGuestProbe' | 'sendGroupProbe'> {
+  async function request(method: 'getMe' | 'getChat' | 'getChatMember' | 'sendMessage' | 'answerGuestQuery' | 'answerCallbackQuery', body: Record<string, unknown>, timeout = 10_000) {
     const response = await fetchTelegram(`https://api.telegram.org/bot${botToken}/${method}`, {
-      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10_000),
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(timeout),
       headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
     });
-    if (!response.ok) throw new Error('Telegram API request failed');
+    if (!response.ok) {
+      if (method === 'sendMessage' && response.status === 400) {
+        const error = await response.json().catch(() => undefined) as { description?: string } | undefined;
+        if (/\bBUTTON_(?:URL|USER)_INVALID\b/.test(error?.description ?? '')) throw new RejectedProfileLink();
+      }
+      throw new Error('Telegram API request failed');
+    }
     const result = await response.json() as { ok?: boolean; result?: Record<string, unknown> };
     if (result.ok !== true || !result.result) throw new Error('Telegram API result unavailable');
     return result.result;
@@ -54,6 +62,11 @@ export function telegramTransport(
           typeof bot.username !== 'string' || !/^[a-z][a-z0-9_]{4,31}$/i.test(bot.username)) return;
       return { botId, botUsername: bot.username.toLowerCase() };
     },
+    async getGroupMemberProfile(chatId, userId) {
+      const member = await request('getChatMember', { chat_id: chatId, user_id: Number(userId) }, 1000);
+      const user = member.user as Record<string, unknown> | undefined;
+      if (telegramId(user?.id) === userId) return telegramProfile(user);
+    },
     async getGroupTitle(chatId) {
       const chat = await request('getChat', { chat_id: chatId });
       if (closedGroup(chat, chatId)) return groupTitle(chat);
@@ -63,10 +76,19 @@ export function telegramTransport(
     },
     async sendAdmin(messageId, text, threadId, markup) {
       if (await privateTopicsEnabled() !== (threadId !== undefined)) throw new Error('Private chat topic mode changed');
-      await request('sendMessage', {
+      const target = {
         chat_id: config.adminUserId, text, message_thread_id: threadId, reply_markup: markup,
         reply_parameters: { message_id: messageId, allow_sending_without_reply: false },
-      });
+      };
+      try {
+        await request('sendMessage', target);
+      } catch (error) {
+        if (!(error instanceof RejectedProfileLink) || !Array.isArray(markup?.inline_keyboard)) throw error;
+        const rows = markup.inline_keyboard as Record<string, unknown>[][];
+        if (!rows.some(row => row.some(button => 'url' in button))) throw error;
+        const inline_keyboard = rows.map(row => row.filter(button => !('url' in button))).filter(row => row.length);
+        await request('sendMessage', { ...target, reply_markup: { inline_keyboard } });
+      }
     },
     async answerGuestProbe(queryId) {
       const text = 'Тест: получен guest_message';
