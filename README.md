@@ -11,7 +11,7 @@ The server runs on TypeScript and Node.js 24 in `app/`. It verifies Telegram web
 uses the connected Dot directly; an OpenAI API assistant or a local Codex relay
 is unnecessary. Verify background execution with your own Dot after setup.
 
-Authentication follows the [Aqualyze design](https://github.com/dm0/aqualyze/tree/c5f0fd37bf363c57173851c05ba4b96ec54a3fd5/server/auth). Identity Platform handles Google sign-in. The bridge verifies the ID token and requests consent before issuing its own opaque MCP access and refresh tokens. It uses its own Identity Platform configuration.
+Identity Platform handles Google sign-in. The bridge verifies the ID token and requests consent before issuing its own opaque MCP access and refresh tokens.
 
 | Endpoint | Purpose |
 | --- | --- |
@@ -31,7 +31,9 @@ Pushing a `vX.Y.Z` tag starts Cloud Build. After validation and tests, it deploy
 
 ## GCP setup
 
-Run these commands in Cloud Shell or a local terminal with the Google Cloud CLI. Select your project, billing account, and region first. The examples specify the project explicitly.
+Start with a GitHub fork or copy you can administer and push tags to, a Google Cloud project with billing, a Telegram account, and a ChatGPT workspace that allows custom OAuth MCP servers and MCP Events for your Dot. The project must permit public HTTPS invocation for Telegram and ChatGPT. Use [Cloud Shell](https://shell.cloud.google.com/) or a Bash terminal with the Google Cloud CLI, Git, Python 3, and curl. Run Git commands from your clone with `origin` pointing to your fork or copy. Keep the same shell for the exported variables below.
+
+Follow the sections in order: create the build and runtime resources, deploy a private revision to obtain its HTTPS origin, configure Identity Platform and Telegram, then connect ChatGPT and verify a reply. Optional topics and groups can be configured later.
 
 ### 1. Project, billing, and APIs
 
@@ -50,14 +52,14 @@ gcloud services enable \
   serviceusage.googleapis.com cloudresourcemanager.googleapis.com \
   cloudfunctions.googleapis.com run.googleapis.com cloudbuild.googleapis.com \
   artifactregistry.googleapis.com storage.googleapis.com logging.googleapis.com \
-  iam.googleapis.com \
+  iam.googleapis.com secretmanager.googleapis.com \
   --project="$BRIDGE_PROJECT"
 
 gcloud projects describe "$BRIDGE_PROJECT"
 gcloud billing projects describe "$BRIDGE_PROJECT"
 ```
 
-Check that billing is enabled and that your region supports the chosen runtime, Cloud Run functions, and second-generation Cloud Build repositories. Billing budget alerts notify you about spending. Build and storage charges can still accrue when the function scales to zero.
+Check that billing is enabled and that your region supports Node.js 24 on Cloud Run functions, second-generation Cloud Build repositories, Firestore, and Cloud Tasks. The examples use one region for all regional resources. Secret Manager is for the Cloud Build GitHub connection. The bridge's runtime configuration is separate. Build and storage charges can still accrue when the function scales to zero.
 
 `gcloud functions deploy` uses `cloudresourcemanager.googleapis.com` to validate the project. If the error reports `reason: SERVICE_DISABLED`, have a project administrator enable the API named in the `service` field, wait for the change to take effect, and retry the same build. The build service account can deploy without the Service Usage Admin role once the required APIs are enabled.
 
@@ -141,7 +143,7 @@ In Cloud Build → Triggers, configure the trigger as follows.
 | Region | The repository connection's region |
 | Tag pattern (RE2) | The expression below |
 | Configuration | Cloud Build configuration file from the repository |
-| Path | `/cloudbuild.yaml` |
+| Path | `cloudbuild.yaml` (from the repository root) |
 | Service account | `bridge-release@PROJECT_ID.iam.gserviceaccount.com` |
 
 ```regex
@@ -152,20 +154,20 @@ The pattern matches releases such as `v0.1.0` and `v1.2.3`. Leading zeroes, miss
 
 | Substitution | Value |
 | --- | --- |
-| `_REGION` | Function region |
-| `_FUNCTION_NAME` | `telegram-dot-bridge`, or your chosen function name |
+| `_REGION` | Value of `BRIDGE_REGION` |
+| `_FUNCTION_NAME` | Value of `BRIDGE_FUNCTION`; defaults to `telegram-dot-bridge` |
 | `_RUNTIME` | `nodejs24` |
 | `_ENTRY_POINT` | `bridge` |
 | `_SOURCE_DIR` | `app`, which contains `.gcloudignore` |
 | `_VERIFY_IMAGE` | `node:24-bookworm-slim` |
-| `_RUNTIME_SERVICE_ACCOUNT` | `bridge-runtime` email |
-| `_FUNCTION_BUILD_SERVICE_ACCOUNT` | `bridge-build` email |
-| `_STAGE_BUCKET` | Bucket name without `gs://` |
-| `_ARTIFACT_REPOSITORY` | Docker repository ID |
+| `_RUNTIME_SERVICE_ACCOUNT` | Value of `BRIDGE_RUNTIME_SA` |
+| `_FUNCTION_BUILD_SERVICE_ACCOUNT` | Value of `BRIDGE_BUILD_SA` |
+| `_STAGE_BUCKET` | Value of `BRIDGE_STAGE_BUCKET`, without `gs://` |
+| `_ARTIFACT_REPOSITORY` | Value of `BRIDGE_ARTIFACT_REPO`; defaults to `telegram-dot-bridge` |
 | `_MAX_INSTANCES` | Defaults to `2` |
-| `_RUNTIME_ENV_FILE` | Defaults to `deploy/runtime.env.json`. Set it to an empty string to skip updating runtime variables from Git. |
+| `_RUNTIME_ENV_FILE` | Leave unset for the first deployment. The default is empty, which preserves runtime variables. |
 
-Cloud Build supplies `PROJECT_ID`, `TAG_NAME`, and `COMMIT_SHA`. The build explicitly deploys into its own project and rejects empty required settings. Keep secrets out of substitutions. [Cloud Build substitutions](https://docs.cloud.google.com/build/docs/configuring-builds/substitute-variable-values)
+Enter actual values in the trigger form. Cloud Build cannot read the variables exported in your shell. Cloud Build supplies `PROJECT_ID`, `TAG_NAME`, and `COMMIT_SHA` and deploys into the trigger's project. Keep secrets out of substitutions. [Cloud Build substitutions](https://docs.cloud.google.com/build/docs/configuring-builds/substitute-variable-values)
 
 ## Runtime resources
 
@@ -177,6 +179,8 @@ gcloud services enable firestore.googleapis.com cloudtasks.googleapis.com \
 
 gcloud firestore databases create --database='(default)' \
   --project="$BRIDGE_PROJECT" --location="$BRIDGE_REGION" --type=firestore-native
+gcloud firestore fields ttls update deleteAfter --enable-ttl \
+  --project="$BRIDGE_PROJECT" --database='(default)' --collection-group=telegram_dot_bridge
 
 gcloud tasks queues create bridge-delivery --project="$BRIDGE_PROJECT" \
   --location="$BRIDGE_REGION" --max-attempts=16 --min-backoff=30s --max-backoff=300s \
@@ -196,71 +200,141 @@ gcloud iam service-accounts add-iam-policy-binding "$BRIDGE_TASK_SA" \
 
 Reuse an existing database with its configured ID and location. Cloud Tasks OIDC uses Google's Cloud Tasks service agent with `roles/cloudtasks.serviceAgent`, which Google normally provisions for new projects. Reserve this role for that service agent. The bridge verifies the task ID token signature, issuer, audience, email, and `email_verified`. The queue may retry startup failures, and the application caps delivery at eight attempts per MCP event. [Cloud Tasks HTTP targets](https://docs.cloud.google.com/tasks/docs/creating-http-target-tasks)
 
-## Identity Platform and OAuth
+## Deploy the first revision
 
-Use Google Cloud Identity Platform with the Google provider. The bridge runs its own MCP OAuth authorization server. It accepts access tokens issued by the bridge at `/mcp`.
-
-1. Enable the Identity Platform / Identity Toolkit API in the identity project. The default is the function project. Set `IDENTITY_PLATFORM_PROJECT_ID` for a separate project.
-2. Enable the **Google** provider in Identity Platform, set a support email, and add the hostname from `PUBLIC_URL` to **Authorized domains**.
-3. Configure the consent screen and audience in Google Auth Platform. In Testing mode, add your Google account as a test user. Create a **Web application** OAuth client and authorize the exact callback `PUBLIC_URL/oauth/google/callback`. Put this client in the Identity Platform Google provider settings and keep its client secret there.
-4. Set `IDENTITY_PLATFORM_API_KEY` on the function to the Identity Toolkit project API key. If you restrict the key by API, include `identitytoolkit.googleapis.com`. This server-side CODE_FLOW needs a key that can be used without browser referrers.
-5. Register your Google account in the project using the official Google sign-in example linked below, or use an account already linked to Google in that project. Copy its UID from **Users** into `ALLOWED_IDENTITY_UID`. The bridge requires that UID, a verified email, and the `google.com` provider. Use the actual provider-linked account because creating an email/password entry does not link Google. Tenants and password login are unsupported. The bridge calls `signInWithIdp` with `autoCreate: false`.
-6. Grant the runtime service account permission to read the Identity Platform user.
+Push a new tag from your clone after the trigger is enabled. Choose a free `vX.Y.Z` tag in your repository. Forks can already contain upstream tags, so check before choosing. Tag a commit that contains the Cloud Build configuration described here.
 
 ```bash
-export BRIDGE_IDENTITY_PROJECT='<identity-platform-project-id>'
+git fetch origin --tags
+git tag --list 'v*' --sort=-version:refname
+read -r -p 'New release tag: ' BRIDGE_RELEASE_TAG
+git tag -a "$BRIDGE_RELEASE_TAG" -m "Release $BRIDGE_RELEASE_TAG" HEAD &&
+  git push origin "refs/tags/$BRIDGE_RELEASE_TAG"
+```
+
+In **Cloud Build → History**, wait for the build to succeed. Its steps validate the release, test the application, and deploy the function. On the first deployment, the function can start with no runtime variables. On subsequent deployments the pipeline checks that `TELEGRAM_ADMIN_USER_ID` is set.
+
+A new HTTP function starts private under Google Cloud IAM. Find the underlying Cloud Run service and use its HTTPS URL as the OAuth origin, Telegram webhook base, and Cloud Tasks target. Set `PUBLIC_URL` explicitly to this value in the runtime settings below. Keep the same origin throughout setup.
+
+```bash
+BRIDGE_RUN_RESOURCE=$(gcloud functions describe "$BRIDGE_FUNCTION" --gen2 \
+  --project="$BRIDGE_PROJECT" --region="$BRIDGE_REGION" \
+  --format='value(serviceConfig.service)')
+export BRIDGE_RUN_SERVICE="${BRIDGE_RUN_RESOURCE##*/}"
+export BRIDGE_PUBLIC_URL=$(gcloud run services describe "$BRIDGE_RUN_SERVICE" \
+  --project="$BRIDGE_PROJECT" --region="$BRIDGE_REGION" --format='value(status.url)')
+printf '%s\n' "$BRIDGE_PUBLIC_URL"
+```
+
+If the hostname or service name is empty, check the project, region, function name, and build result before continuing. A custom domain is optional. If you already mapped one with working HTTPS, use that origin consistently instead.
+
+## Identity Platform and OAuth
+
+Use the function's project for Identity Platform on a fresh install. The bridge runs its own MCP OAuth authorization server and accepts access tokens issued by the bridge at `/mcp`.
+
+1. Enable the APIs and grant the runtime service account permission to read the Identity Platform user using the commands below. Then open **Identity Platform** in the Google Cloud console and select **Enable Identity Platform** to initialize the project if prompted.
+2. In **Google Auth Platform**, complete Branding and Audience. In Testing mode, add your Google account as a test user. Under **Clients**, create a **Web application** OAuth client. Add the exact redirect URI `<BRIDGE_PUBLIC_URL>/oauth/google/callback`, using the actual origin from the preceding section. Also keep the Identity Platform handler URI shown in the Google provider setup if you will use browser sign-in to create the owner account.
+3. In **Identity Platform → Providers**, enable **Google**, set the support email, and configure that OAuth client ID and secret. In **Settings → Security → Authorized domains**, add the hostname from `BRIDGE_PUBLIC_URL` without `https://` or a path.
+4. In **APIs & Services → Credentials**, get or create a key in the identity project. Use it as `IDENTITY_PLATFORM_API_KEY`. For a restricted key, allow the Identity Toolkit API. The bridge makes server-side requests, so the key must work without HTTP referrer restrictions.
+5. Create the owner record by signing in once with Google through the official Identity Platform JavaScript example. Use the SDK configuration from **Identity Platform → Providers → Application setup details**, serve the example over HTTP (for example with `python3 -m http.server 8000 --bind 127.0.0.1` for `http://localhost:8000`), and add `localhost` to Identity Platform's authorized domains for that test if necessary. The Google browser flow uses the provider's `https://<auth-domain>/__/auth/handler` redirect URI. Use the actual handler shown by Identity Platform. After signing in, find the account under **Identity Platform → Users**, confirm the Google provider, and copy its **UID** into `ALLOWED_IDENTITY_UID`. You can reuse an existing Google-linked account in this project. The bridge requires a verified Google email and an existing account, since it sets `autoCreate: false`. Remove any temporary authorized domain when it is no longer needed.
+
+```bash
+export BRIDGE_IDENTITY_PROJECT="$BRIDGE_PROJECT"
 gcloud services enable identitytoolkit.googleapis.com --project="$BRIDGE_IDENTITY_PROJECT"
 gcloud projects add-iam-policy-binding "$BRIDGE_IDENTITY_PROJECT" \
   --member="serviceAccount:$BRIDGE_RUNTIME_SA" --role=roles/firebaseauth.viewer
 ```
 
-Google returns the user to `/oauth/google/callback`. The MCP client receives a separate authorization code at its registered redirect URI. Register each callback with the corresponding service. [Google provider](https://docs.cloud.google.com/identity-platform/docs/web/google) · [CODE_FLOW](https://docs.cloud.google.com/identity-platform/docs/reference/rest/v1/accounts/createAuthUri)
+If you deliberately use a separate Identity Platform project, change `BRIDGE_IDENTITY_PROJECT` before running the commands and set `IDENTITY_PLATFORM_PROJECT_ID` on the function. Google returns the user to `/oauth/google/callback`. The MCP client receives a separate authorization code at its own registered redirect URI. [Google provider and browser sign-in example](https://docs.cloud.google.com/identity-platform/docs/web/google) · [CODE_FLOW](https://docs.cloud.google.com/identity-platform/docs/reference/rest/v1/accounts/createAuthUri)
 
-### Connect ChatGPT and Dot
+## Create the Telegram bot and find the owner ID
 
-After the first release, connect `PUBLIC_URL/mcp` through **Add custom MCP server** with OAuth in the account or space that contains your Dot. Check discovery of `get_message`, `send_reply`, and `telegram.message.received`. Then confirm that the plugin policy allows background calls to `send_reply`. The bridge supports Streamable HTTP via `initialize`. MCP 2.0 discovery is unsupported.
+Open [@BotFather](https://t.me/BotFather), send `/newbot`, choose a display name and a unique username ending in `bot`, and save the token privately. For the first unthreaded private-chat test, leave **Threaded Mode** off. Open the link to your new bot from your owner account and press **Start**, then send `ping setup` in its private chat. A newly created bot has no webhook, so the Bot API can return the private message via `getUpdates`.
 
-Choose **CIMD** when the form offers it and leave **Client ID** and **Client Secret** blank. The bridge loads the public document at `https://chatgpt.com/oauth/client.json`, validates it, and uses the exact redirect URI it contains. The client document is allowlisted, redirects are disabled, and the cache lasts five minutes. OAuth discovery advertises `none`, PKCE S256, `iss`, and the `telegram:reply` scope. [OpenAI OAuth requirements](https://developers.openai.com/plugins/build/auth)
+Define the following helper in your local Bash session. It prompts for credentials and prints only the verified private IDs or the webhook check result. It uses Python's standard library.
 
-To register a public client manually, set the optional `MCP_OAUTH_CLIENTS` environment variable to a JSON string.
+```bash
+bridge_telegram_setup() {
+  python3 - "$@" <<'PY'
+from getpass import getpass
+import json
+import re
+import sys
+from urllib.error import URLError
+from urllib.request import Request, urlopen
 
-```json
-[{"id":"bridge-chatgpt","name":"ChatGPT","redirectUris":["https://chatgpt.com/connector_platform_oauth_redirect"]}]
+action = sys.argv[1]
+token = getpass('BotFather token: ')
+if not re.fullmatch(r'\d+:[A-Za-z0-9_-]+', token):
+    sys.exit('Invalid token format.')
+
+def call(method, **params):
+    request = Request(f'https://api.telegram.org/bot{token}/{method}',
+                      data=json.dumps(params).encode(),
+                      headers={'Content-Type': 'application/json'})
+    try:
+        with urlopen(request, timeout=15) as result:
+            data = json.load(result)
+        if data['ok']:
+            return data['result']
+    except (URLError, TimeoutError, ValueError):
+        pass
+    sys.exit(f'{method} failed. Check the credentials and settings.')
+
+if action == 'owner-id':
+    if call('getWebhookInfo')['url']:
+        sys.exit('Use a new bot without a webhook for this discovery step.')
+    ids = set()
+    for update in call('getUpdates', allowed_updates=['message']):
+        message = update.get('message', {})
+        chat, sender = message.get('chat', {}), message.get('from', {})
+        if (chat.get('type') == 'private' and not sender.get('is_bot')
+                and chat.get('id') and chat['id'] == sender.get('id')):
+            ids.add(chat['id'])
+    if len(ids) != 1:
+        sys.exit('Expected one private sender. Use only your own account and send a fresh message.')
+    print(ids.pop())
+elif action == 'set-webhook':
+    url = sys.argv[2].rstrip('/') + '/telegram/webhook'
+    secret = getpass('Configured TELEGRAM_WEBHOOK_SECRET: ')
+    if not re.fullmatch(r'[A-Za-z0-9_-]{32,256}', secret):
+        sys.exit('Invalid webhook secret format.')
+    updates = ['message', 'guest_message', 'callback_query']
+    call('setWebhook', url=url, secret_token=secret, allowed_updates=updates)
+    info = call('getWebhookInfo')
+    if info['url'] != url or set(info.get('allowed_updates', ())) != set(updates):
+        sys.exit('Webhook configuration did not match.')
+    print('Webhook configured. Pending updates:', info['pending_update_count'])
+else:
+    sys.exit('Use owner-id or set-webhook.')
+PY
+}
+
+bridge_telegram_setup owner-id
 ```
 
-Copy the exact redirect URI from the connection form. This JSON can go in `deploy/runtime.env.json` because it contains no secret. Confidential clients, DCR, `private_key_jwt`, and Codex loopback callbacks are unsupported. After Google sign-in, choose **Allow** on the bridge's consent screen to issue the authorization code.
+Use the printed value as `TELEGRAM_ADMIN_USER_ID`. Generate the webhook secret locally with the command below and save it alongside the token for the next steps. It is a value you choose, separate from the BotFather token.
 
-Copy the chat ID for your route and explicitly ask your Dot to subscribe. For example:
-
-> Subscribe to `telegram.message.received` for my authorized private chat. For each event, answer `data.text` through `send_reply` using `data.event_id`. Reply to `ping <label>` with `pong <label>`. You may send these replies in the background. If the tool returns `sending` or `unknown`, avoid sending a second copy.
-
-You can leave `CALLBACK_ALLOWED_HOSTS` unset for OAuth setup. An empty list rejects all MCP Events callback destinations. Before subscribing, add the confirmed callback hostname from the OpenAI setup or diagnostics. Use exact hostnames separated by commas. After deploying the updated configuration, retry the subscription. Keep signing secrets and full callback URLs out of Git and logs. DNS is checked on each connection. Private, loopback, link-local, and other non-public addresses are rejected, and redirects are disabled.
-
-If ChatGPT reports a generic subscription error, filter by service and MCP result in Logs Explorer.
-
-```text
-resource.type="cloud_run_revision"
-resource.labels.service_name="telegram-dot-bridge"
-jsonPayload.code="BRIDGE_MCP_RESULT"
+```bash
+python3 -c 'import secrets; print(secrets.token_urlsafe(32))'
 ```
-
-`events/list` with result `ok` confirms event discovery. `events/subscribe` with `callback_destination_rejected` indicates a rejected destination, and `callbackHost` contains only the hostname when present. `callback_verification_failed` means the address passed the initial check, but the challenge request or validation failed. `rpcCode` contains the JSON-RPC code even when the HTTP log shows 200.
 
 ## Function environment variables
 
-Set these three values as **runtime environment variables** in the function's Cloud Run service, under **Edit & deploy new revision → Variables & secrets → Variables**.
+In **Cloud Run**, open the service named by `BRIDGE_RUN_SERVICE`. Choose **Edit & deploy new revision → Variables & secrets → Variables**, enter these six runtime variables, and deploy the revision. Use the values collected above.
 
 | Runtime variable | Value |
 | --- | --- |
+| `PUBLIC_URL` | Exact root HTTPS origin from `BRIDGE_PUBLIC_URL`, without a path |
+| `TELEGRAM_ADMIN_USER_ID` | Private Telegram owner ID printed by `bridge_telegram_setup owner-id` |
 | `TELEGRAM_BOT_TOKEN` | Full bot token from BotFather |
 | `TELEGRAM_WEBHOOK_SECRET` | Random string of 32–256 characters from `A–Z a–z 0–9 _ -` |
+| `ALLOWED_IDENTITY_UID` | UID of the Google-linked owner under Identity Platform → Users |
 | `IDENTITY_PLATFORM_API_KEY` | Identity Toolkit project API key |
 
 The bridge reads `process.env` directly. `app/.env.example` lists the variable names as a reference. These variables are separate from Cloud Build environment variables and substitutions. This setup can run without Secret Manager or `secretmanager.secretAccessor`. Keep credentials out of Git, shell commands, and logs, and disable HTTP debug logging for requests with credentials.
 
-You can deploy a private first revision before setting these values. `/health` responds, and application routes return 503 until all required settings are present. Configure the runtime variables before testing OAuth and the webhook.
-
-Cloud Build reads `deploy/runtime.env.json` from the release tag by default. It sets `PUBLIC_URL`. If your `deploy-on-tag` trigger overrides `_RUNTIME_ENV_FILE`, remove the override to use `cloudbuild.yaml`, or point it to the desired JSON file. Put only non-secret build-managed variables in that file. See `deploy/runtime.env.example.json` for an example. A missing or invalid file fails the build when a path is specified. Set `_RUNTIME_ENV_FILE` to an empty string to keep all variable management manual.
+Cloud Build preserves manually configured values on subsequent releases. For an optional Git-managed configuration, copy [`deploy/runtime.env.example.json`](deploy/runtime.env.example.json) to a file in `deploy/` in your own repository, keep only the non-secret settings you want the build to manage, replace every placeholder, and set `_RUNTIME_ENV_FILE` in the trigger to that file's path. A missing or invalid file fails validation. If an existing trigger explicitly points to the former `deploy/runtime.env.json`, remove that override before deploying this version, or point it to a valid file in your own repository. An already configured `PUBLIC_URL` stays on the function when the file is omitted.
 
 Explicit values take precedence over defaults.
 
@@ -278,24 +352,75 @@ Explicit values take precedence over defaults.
 | `MCP_OAUTH_CLIENTS` | `[]` |
 | `CALLBACK_ALLOWED_HOSTS` | Empty list, which rejects all callback destinations |
 
-Set `TELEGRAM_ADMIN_USER_ID`, `ALLOWED_IDENTITY_UID`, and the three required values above. `TELEGRAM_ADMIN_USER_ID` is the owner's positive numeric Telegram ID. The bridge checks both the chat ID and the sender's ID in private chat. Group access grants permission to use the bridge in that group. Admin actions still require the owner's private chat. OAuth is separately bound to `ALLOWED_IDENTITY_UID`. The default queue and service account names assume you have already created those resources. [Cloud Run metadata](https://docs.cloud.google.com/run/docs/container-contract#metadata-server)
+The bridge checks both the chat ID and the sender's ID against `TELEGRAM_ADMIN_USER_ID` in private chat. Group access grants permission to use the bridge in that group. Admin actions still require the owner's private chat. OAuth is separately bound to `ALLOWED_IDENTITY_UID`. The default queue and service account names match the resources created above. [Cloud Run metadata](https://docs.cloud.google.com/run/docs/container-contract#metadata-server)
 
-`PUBLIC_URL` must be a root HTTPS origin because it is the OAuth issuer. For OAuth discovery, use the Cloud Run service origin or your custom domain. Set it explicitly for a custom domain, a disabled default Cloud Run URL, or a service with only a non-deterministic URL. For a short service name, you can calculate the URL before the first deployment.
-
-```bash
-gcloud projects describe "$BRIDGE_PROJECT" --format='value(projectNumber)'
-# https://SERVICE_NAME-PROJECT_NUMBER.REGION.run.app
-```
-
-After the first private deployment, verify `serviceConfig.service` and the service URL. The default service name is `telegram-dot-bridge`. The `SERVICE_NAME-PROJECT_NUMBER` segment must fit within 63 characters. Use a confirmed address when the deterministic format does not apply. The build rejects placeholder values. [Cloud Run URL format](https://docs.cloud.google.com/run/docs/triggering/https-request)
+When `PUBLIC_URL` is unset, the fallback deterministic URL assumes `<service>-<project-number>` fits a 63-character DNS label and that the default Cloud Run endpoint is enabled. Using the URL returned by Cloud Run avoids that assumption. [Cloud Run URL format](https://docs.cloud.google.com/run/docs/triggering/https-request)
 
 `ci/release.sh` updates only the keys in the selected JSON file via `--update-env-vars` in a structured flags file. Manually configured credentials and other runtime variables stay in place. JSON values with commas and quotes pass through without shell evaluation. To remove an existing variable, edit the runtime configuration directly. [Environment flags](https://docs.cloud.google.com/sdk/gcloud/reference/functions/deploy) · [Structured flags file](https://docs.cloud.google.com/sdk/gcloud/reference/topic/flags-file)
 
 Rotate a token or API key by updating its runtime value and deploying a new revision. When you rotate `TELEGRAM_WEBHOOK_SECRET`, update Telegram's `setWebhook` secret in coordination.
 
-If you used the previous Secret Manager configuration, remove the `_BOT_TOKEN_SECRET_VERSION`, `_WEBHOOK_SECRET_VERSION`, and `_IDENTITY_API_KEY_SECRET_VERSION` trigger substitutions. Remove existing references under **Variables & secrets → Secrets**, then add ordinary variables with the same names under **Variables**. The pipeline no longer manages these bindings. Existing secret versions stay in Secret Manager and continue to count against its quota. Identity Platform project, UID, and API key settings replace `OAUTH_ISSUER`, `OAUTH_JWKS_URI`, and `ALLOWED_OAUTH_SUB`.
+## Enable HTTP access and register the webhook
 
-### OAuth lifetimes and revocation
+Before opening access, configure a Log Router exclusion on every sink that stores Cloud Run request logs for this service (including `_Default`). Standard request logs can include Google code and state values in OAuth URLs. Replace `YOUR_RUN_SERVICE` with the actual service name and keep application logging enabled.
+
+```text
+resource.type="cloud_run_revision"
+resource.labels.service_name="YOUR_RUN_SERVICE"
+log_id("run.googleapis.com/requests")
+httpRequest.requestUrl =~ "/(authorize|oauth/[^?]*|token)([?]|$)"
+```
+
+Telegram and ChatGPT need unauthenticated invocation at the Google Cloud IAM layer. The application still checks the Telegram secret, OAuth access token, and Cloud Tasks OIDC token on their respective routes. The following binding requires permission to change the service IAM policy. If your organization disallows public invocation, resolve that constraint before registering external callers. Subsequent tagged deployments preserve the invocation policy. [HTTP IAM](https://docs.cloud.google.com/functions/docs/securing/managing-access-iam)
+
+```bash
+gcloud run services add-iam-policy-binding "$BRIDGE_RUN_SERVICE" \
+  --project="$BRIDGE_PROJECT" --region="$BRIDGE_REGION" \
+  --member=allUsers --role=roles/run.invoker
+
+curl -fsS "$BRIDGE_PUBLIC_URL/health"
+curl -fsS "$BRIDGE_PUBLIC_URL/.well-known/oauth-authorization-server"
+```
+
+Expect `{"ok":true}` from `/health` and an `issuer` equal to `BRIDGE_PUBLIC_URL` in the OAuth metadata. `/health` checks liveness only. If discovery returns 503, check the missing or invalid setting in the `BRIDGE_CONFIGURATION_UNAVAILABLE` application log. After both checks succeed, register the webhook and enter the same secret used by the function. The helper includes all three supported update types and verifies the result with `getWebhookInfo`. [Telegram setWebhook](https://core.telegram.org/bots/api#setwebhook)
+
+```bash
+bridge_telegram_setup set-webhook "$BRIDGE_PUBLIC_URL"
+```
+
+## Connect ChatGPT and Dot
+
+Connect `<BRIDGE_PUBLIC_URL>/mcp` through **Add custom MCP server** with OAuth in the account or space that contains your Dot. Sign in as the Google user configured above. Check discovery of `get_message`, `send_reply`, and `telegram.message.received`. Confirm that the plugin policy allows background calls to `send_reply`. The bridge supports Streamable HTTP via `initialize`. MCP 2.0 discovery is unsupported.
+
+Choose **CIMD** when the form offers it and leave **Client ID** and **Client Secret** blank. The bridge loads the public document at `https://chatgpt.com/oauth/client.json`, validates it, and uses the exact redirect URI it contains. The client document is allowlisted, redirects are disabled, and the cache lasts five minutes. OAuth discovery advertises `none`, PKCE S256, `iss`, and the `telegram:reply` scope. [OpenAI OAuth requirements](https://developers.openai.com/plugins/build/auth)
+
+To register a public client manually, set the optional `MCP_OAUTH_CLIENTS` environment variable to a JSON string.
+
+```json
+[{"id":"bridge-chatgpt","name":"ChatGPT","redirectUris":["https://chatgpt.com/connector_platform_oauth_redirect"]}]
+```
+
+Copy the exact redirect URI from the connection form. Set this JSON as a runtime variable or use your own optional Cloud Build runtime file. Confidential clients, DCR, `private_key_jwt`, and Codex loopback callbacks are unsupported. After Google sign-in, choose **Allow** on the bridge's consent screen to issue the authorization code.
+
+For the first test, set `chat_id` to the same numeric ID as `TELEGRAM_ADMIN_USER_ID` (as a decimal string) and omit `route_key`. Explicitly ask your Dot to subscribe. For example:
+
+> Subscribe to `telegram.message.received` for my authorized private chat. For each event, answer `data.text` through `send_reply` using `data.event_id`. Reply to `ping <label>` with `pong <label>`. You may send these replies in the background. If the tool returns `sending` or `unknown`, avoid sending a second copy.
+
+You can leave `CALLBACK_ALLOWED_HOSTS` unset for OAuth setup. An empty list rejects all MCP Events callback destinations. Add the confirmed callback hostname from your OpenAI setup to the runtime variable. If the setup does not show it, try the subscription once with the list empty and check `callbackHost` using the filter below. Confirm the hostname belongs to the intended OpenAI integration before adding it. Use exact hostnames separated by commas. Deploy the runtime-variable update as a new Cloud Run revision and retry the subscription. Keep signing secrets and full callback URLs out of Git and logs. DNS is checked on each connection. Private, loopback, link-local, and other non-public addresses are rejected, and redirects are disabled.
+
+If ChatGPT reports a generic subscription error, filter by service and MCP result in Logs Explorer.
+
+```text
+resource.type="cloud_run_revision"
+resource.labels.service_name="YOUR_RUN_SERVICE"
+jsonPayload.code="BRIDGE_MCP_RESULT"
+```
+
+Replace `YOUR_RUN_SERVICE` with the actual service name. `events/list` with result `ok` confirms event discovery. `events/subscribe` with `callback_destination_rejected` indicates a rejected destination, and `callbackHost` contains only the hostname when present. `callback_verification_failed` means the address passed the initial check, but the challenge request or validation failed. `rpcCode` contains the JSON-RPC code even when the HTTP log shows 200.
+
+Once the subscription is confirmed, send `ping first-deploy` in the owner's private chat. Expect one `pong first-deploy` from the bot. Then proceed to [additional acceptance checks](#acceptance-testing-diagnostics-and-rollback), or configure topics and groups below.
+
+## OAuth lifetimes and revocation
 
 The `Secure`, `HttpOnly`, `SameSite=Lax` login cookie lasts ten minutes. Google state is bound to the cookie and consumed once. The consent POST checks Origin and CSRF. Authorization codes last two minutes and are redeemed atomically after checking the client, redirect URI, issuer, resource, and PKCE. Access tokens last ten minutes. An authenticated MCP request or a successful token refresh extends the OAuth grant's 30-day idle window. Sign in again after that window expires. Refresh tokens rotate on use.
 
@@ -304,8 +429,6 @@ Confirmed replay of an old refresh token revokes its family, including access to
 Firebase Admin SDK checks the Google ID token signature, project issuer and audience, and revocation at sign-in. Consent and refresh recheck account status and `tokensValidAfterTime`. Revoking Google sessions or disabling the account blocks refresh. Existing access tokens and incoming event subscriptions then expire within ten minutes. To revoke access immediately, delete the grant's `oauth:…` document. Subsequent MCP requests and event deliveries will fail authorization.
 
 Grant and new event documents use the Firestore timestamp field `deleteAfter`. The collection-level TTL policy applies only to documents with that field. The application enforces expiry independently of asynchronous deletion. Keep the subscription's numeric `expiresAt` separate from the TTL policy.
-
-Before signing in, configure a Log Router exclusion for Cloud Run request logs on `/authorize`, `/oauth/*`, and `/token`. Standard request logs can include URLs with one-time Google code and state values. Apply the exclusion to every sink that stores these request logs, including `_Default`, and keep application logging enabled. Application logs omit URLs, queries, cookies, bodies, and tokens.
 
 ## State and delivery guarantees
 
@@ -344,34 +467,6 @@ The subscription signing secret is stored in Firestore without additional applic
 Message text is stored for delivery and `get_message` and omitted from application logs. Access to an event and the ability to reply end 24 hours after receipt, regardless of physical deletion. For new events, including ordinary private chat, the bridge sets `deleteAfter` to one day after the later of bridge receipt and Telegram send time. Replies and retries leave that timestamp fixed. Historical documents without `deleteAfter` are left untouched. Telegram messages at least a day old are rejected.
 
 Enable Firestore TTL for the `deleteAfter` field on the `STATE_COLLECTION` collection group in the selected database. In the console, open **Firestore → Time to live**, select `FIRESTORE_DATABASE` (defaults to `(default)`), and verify the policy for `telegram_dot_bridge` or your chosen collection. With an active policy Firestore typically deletes expired documents within the following 24 hours. Without one, they remain stored after logical expiry. [Firestore TTL](https://firebase.google.com/docs/firestore/ttl#ttl_deletion)
-
-## First release and HTTP access
-
-Once configuration and tests are ready, merge your changes into the main branch and create a **new** tag on the verified commit.
-
-```bash
-git tag -a v0.1.0 -m 'Release v0.1.0' '<verified-commit-sha>'
-git push origin refs/tags/v0.1.0
-```
-
-Keep published tags immutable. Cloud Build tests the tagged source before running `gcloud functions deploy --gen2`. The deployment labels the function with the commit and release, using hyphens in place of dots in the release label.
-
-A new HTTP function is private under GCP IAM by default, and releases preserve its existing invocation policy. After checking that sensitive routes enforce application authentication, a project administrator can allow public HTTP invocation for Telegram and MCP on the function's Cloud Run service. Get the actual service name first.
-
-```bash
-gcloud functions describe "$BRIDGE_FUNCTION" --gen2 \
-  --project="$BRIDGE_PROJECT" --region="$BRIDGE_REGION" \
-  --format='value(serviceConfig.service)'
-```
-
-```bash
-export BRIDGE_RUN_SERVICE='<service-name-from-output>'
-gcloud run services add-iam-policy-binding "$BRIDGE_RUN_SERVICE" \
-  --project="$BRIDGE_PROJECT" --region="$BRIDGE_REGION" \
-  --member=allUsers --role=roles/run.invoker
-```
-
-An organization policy may restrict public access. Consult your project administrator if it does. Sensitive routes still require their own authorization, including OIDC for internal task delivery. Separately configure Telegram `setWebhook` with `secret_token`, connect the plugin to the intended Dot, and create its MCP Events subscription. [HTTP IAM](https://docs.cloud.google.com/functions/docs/securing/managing-access-iam)
 
 ## Discover chats and topics without entering IDs
 

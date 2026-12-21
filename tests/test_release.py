@@ -248,7 +248,7 @@ class ReleasePipelineTest(unittest.TestCase):
         self.assertFalse((self.workspace / 'injected').exists())
 
     def test_bootstrap_deploy_needs_no_runtime_file_or_credentials(self):
-        self.values['_RUNTIME_ENV_FILE'] = ''
+        self.values['_RUNTIME_ENV_FILE'] = self.config['substitutions']['_RUNTIME_ENV_FILE']
         self.runtime_file.unlink()
         self.process_env.update(TEST_DESCRIBE_OUTPUT='ResponseError: status=[404]', TEST_DESCRIBE_EXIT='1')
         step, result = self.run_pipeline()
@@ -259,15 +259,15 @@ class ReleasePipelineTest(unittest.TestCase):
         self.assertFalse(any(arg.startswith(('--flags-file', '--env-vars', '--set-env', '--clear-env', '--update-env', '--remove-env')) or 'secrets' in arg for arg in args))
         self.assertFalse(self.flags_record.exists())
 
-    def test_default_runtime_file_only_updates_public_url(self):
-        path = self.config['substitutions']['_RUNTIME_ENV_FILE']
-        self.values['_RUNTIME_ENV_FILE'] = path
-        shutil.copyfile(ROOT / path, self.workspace / path)
+    def test_default_release_preserves_existing_runtime_settings(self):
+        self.values['_RUNTIME_ENV_FILE'] = self.config['substitutions']['_RUNTIME_ENV_FILE']
+        self.runtime_file.unlink()
         step, result = self.run_pipeline()
         self.assertEqual(step, 'complete', result.stderr)
-        self.assertEqual(json.loads(self.flags_record.read_text()), {
-            '--update-env-vars': {'PUBLIC_URL': 'https://dm0-telegram-aidot-bridge.cloud.run'},
-        })
+        self.assertFalse(self.flags_record.exists())
+        calls = [json.loads(line) for line in self.record.read_text().splitlines()]
+        self.assertEqual([call[:2] for call in calls], [['functions', 'describe'], ['functions', 'deploy']])
+        self.assertFalse(any('env-vars' in arg or arg.startswith('--flags-file') for arg in calls[1]))
 
     def test_existing_bridge_requires_admin_id_before_deploy(self):
         for output, exit_code, message in [

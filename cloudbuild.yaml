@@ -44,8 +44,8 @@ substitutions:
   _ARTIFACT_REPOSITORY: telegram-dot-bridge
   _MAX_INSTANCES: '2'
   _VERIFY_IMAGE: node:24-bookworm-slim
-  # Merge the committed runtime settings. An empty override skips the merge.
-  _RUNTIME_ENV_FILE: deploy/runtime.env.json
+  # Opt in to merging a deployment's committed non-secret settings.
+  _RUNTIME_ENV_FILE: ''
 
 options:
   logging: CLOUD_LOGGING_ONLY
