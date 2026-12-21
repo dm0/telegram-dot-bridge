@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-21
+
 ### Added
 
 - License the repository under the MIT License.
@@ -191,7 +193,8 @@ flow still require deployment configuration and acceptance testing.
 - Deployment output is restricted to the function URL to avoid printing manually
   configured runtime credentials in Cloud Build logs.
 
-[Unreleased]: https://github.com/dm0/telegram-dot-bridge/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/dm0/telegram-dot-bridge/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/dm0/telegram-dot-bridge/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/dm0/telegram-dot-bridge/compare/v0.9.1...v0.10.0
 [0.9.1]: https://github.com/dm0/telegram-dot-bridge/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/dm0/telegram-dot-bridge/compare/v0.8.0...v0.9.0
