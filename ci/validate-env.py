@@ -64,4 +64,4 @@ if __name__ == '__main__':
             Path(sys.argv[4]).write_text(json.dumps({'--update-env-vars': settings}))
     except (ValueError, KeyError, IndexError, OSError):
         # Never echo runtime values or parsed input in CI logs.
-        sys.exit('Invalid runtime settings; see deploy/runtime.env.example.json and README.md')
+        sys.exit('Invalid runtime settings; see deploy/runtime.env.example.json and DEPLOYMENT.md')
