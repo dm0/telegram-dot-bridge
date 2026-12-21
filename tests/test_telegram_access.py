@@ -18,8 +18,8 @@ class TelegramAccessCommandsTest(unittest.TestCase):
     def setUp(self):
         self.scope = {"type": "chat", "chat_id": 123}
         self.calls = []
-        self.scoped = [{"command": "ping", "description": "Проверка"}]
-        self.inherited = [{"command": "help", "description": "Помощь"}]
+        self.scoped = [{"command": "ping", "description": "Check"}]
+        self.inherited = [{"command": "help", "description": "Help"}]
         self.private_menu = {"type": "default"}
         self.default_menu = {"type": "commands"}
         self.chat = {"id": 123, "type": "private"}
@@ -59,7 +59,7 @@ class TelegramAccessCommandsTest(unittest.TestCase):
         setup.install(self.call, 123, "ru")
         self.assertEqual(self.mutations(), [
             ("setMyCommands", {"scope": self.scope, "language_code": "ru", "commands": [
-                {"command": "ping", "description": "Проверка"}, setup.ACCESS,
+                {"command": "ping", "description": "Check"}, setup.ACCESS,
             ]}),
             ("setChatMenuButton", {"chat_id": 123, "menu_button": {"type": "commands"}}),
         ])

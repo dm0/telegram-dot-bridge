@@ -91,7 +91,7 @@ export function telegramTransport(
       }
     },
     async answerGuestProbe(queryId) {
-      const text = 'Тест: получен guest_message';
+      const text = 'Test received guest_message';
       await request('answerGuestQuery', { guest_query_id: queryId, result: {
         type: 'article', id: 'guest-diagnostics', title: text, input_message_content: { message_text: text },
       } });
@@ -102,7 +102,7 @@ export function telegramTransport(
           (chat.is_forum === true) !== (threadId !== undefined) || chat.username ||
           (chat.active_usernames !== undefined && (!Array.isArray(chat.active_usernames) || chat.active_usernames.length))) return;
       await request('sendMessage', {
-        chat_id: chatId, text: 'Тест: получен message',
+        chat_id: chatId, text: 'Test received message',
         ...(threadId !== undefined && threadId !== 1 ? { message_thread_id: threadId } : {}),
         reply_parameters: { message_id: messageId, allow_sending_without_reply: false },
       });

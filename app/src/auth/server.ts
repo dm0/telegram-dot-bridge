@@ -126,29 +126,29 @@ export function oauthServer(config: Config, dependencies: { store: Store; now():
         res.set('Referrer-Policy', 'same-origin');
         res.set('Content-Security-Policy', `default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self' ${callbackOrigin}`);
         res.type('html').send(`<!doctype html>
-<html lang="ru">
+<html lang="en">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="light dark">
     <link rel="stylesheet" href="/oauth/consent/consent.css">
-    <title>Подключение Telegram к ${escape(client.name)}</title>
+    <title>Connect Telegram to ${escape(client.name)}</title>
   </head>
   <body>
     <main class="container">
       <article aria-labelledby="consent-title">
-        <h1 id="consent-title">Подключить Telegram к ${escape(client.name)}?</h1>
-        <p>Плагин получит доступ к личному чату с твоим Telegram-ботом. После 30 дней без использования нужно будет войти снова.</p>
+        <h1 id="consent-title">Connect Telegram to ${escape(client.name)}?</h1>
+        <p>The plugin will have access to your private chat with your Telegram bot. After 30 days of inactivity, you will need to sign in again.</p>
         <ul>
-          <li>Читать сообщения, которые ты отправляешь боту.</li>
-          <li>Отправлять один ответ на каждое сообщение, в том числе в фоне.</li>
-          <li>Обрабатывать адресованные боту сообщения в разрешённых закрытых группах и отвечать в исходной теме.</li>
+          <li>Read messages you send to the bot.</li>
+          <li>Send one reply to each message, including in the background.</li>
+          <li>Process messages addressed to the bot in authorized private groups and reply in the original topic.</li>
         </ul>
         <form method="post" action="/oauth/consent">
           <input type="hidden" name="csrf" value="${csrf}">
           <div class="grid">
-            <button type="submit" name="decision" value="allow">Разрешить</button>
-            <button type="submit" name="decision" value="deny" class="secondary outline">Отмена</button>
+            <button type="submit" name="decision" value="allow">Allow</button>
+            <button type="submit" name="decision" value="deny" class="secondary outline">Cancel</button>
           </div>
         </form>
       </article>

@@ -124,12 +124,12 @@ test('Identity Platform → consent → PKCE → opaque MCP token → Telegram r
   });
   assert.ok(((await subscription.json()) as any).result.id);
   await f.post('/telegram/webhook', { update_id: 1, message: {
-    message_id: 1, date: Math.floor(Date.now() / 1000), text: 'пинг marker', chat: { id: 123, type: 'private' }, from: { id: 123, is_bot: false },
+    message_id: 1, date: Math.floor(Date.now() / 1000), text: 'ping marker', chat: { id: 123, type: 'private' }, from: { id: 123, is_bot: false },
   } }, { 'X-Telegram-Bot-Api-Secret-Token': cfg.telegramSecret });
   assert.equal(f.deliveries, 1);
-  const reply = await f.mcp(tokens.access_token, 'tools/call', { name: 'send_reply', arguments: { event_id: 'tg_1', text: 'понг marker' } });
+  const reply = await f.mcp(tokens.access_token, 'tools/call', { name: 'send_reply', arguments: { event_id: 'tg_1', text: 'pong marker' } });
   assert.equal(((await reply.json()) as any).result.structuredContent.state, 'sent');
-  assert.deepEqual(f.messages, ['понг marker']);
+  assert.deepEqual(f.messages, ['pong marker']);
 });
 
 test('authorization rejects bad client, redirect, resource, scope and missing PKCE', async () => {
@@ -214,7 +214,7 @@ test('revoked OAuth family stops a queued MCP event before delivery', async () =
   const postCallback = f.deps.postCallback;
   f.deps.postCallback = async () => ({ status: 503, body: '' });
   assert.equal((await f.post('/telegram/webhook', { update_id: 1, message: {
-    message_id: 1, date: Math.floor(Date.now() / 1000), text: 'пинг marker', chat: { id: 123, type: 'private' }, from: { id: 123, is_bot: false },
+    message_id: 1, date: Math.floor(Date.now() / 1000), text: 'ping marker', chat: { id: 123, type: 'private' }, from: { id: 123, is_bot: false },
   } }, { 'X-Telegram-Bot-Api-Secret-Token': cfg.telegramSecret })).status, 200);
   f.deps.postCallback = postCallback;
   assert.equal((await f.refresh(tokens.refresh_token)).status, 200);

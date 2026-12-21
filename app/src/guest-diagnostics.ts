@@ -19,7 +19,7 @@ export function observeGuestTest(update: Record<string, any>, config: Config, no
   if (!message) return false;
   const chatType = chatTypes.has(message.chat?.type) ? message.chat.type : 'unknown';
   const group = chatType === 'group' || chatType === 'supergroup';
-  const probe = typeof message.text === 'string' && message.text.trim().replace(/\s+/g, ' ').toLowerCase() === `@${diagnostics.botUsername} тест`;
+  const probe = typeof message.text === 'string' && message.text.trim().replace(/\s+/g, ' ').toLowerCase() === `@${diagnostics.botUsername} test`;
   if (!guest && (!group || !probe || message.guest_query_id !== undefined ||
       message.guest_bot_caller_user !== undefined || message.guest_bot_caller_chat !== undefined ||
       message.forward_origin !== undefined)) return false;

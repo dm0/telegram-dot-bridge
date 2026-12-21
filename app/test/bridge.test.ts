@@ -85,7 +85,7 @@ async function fixture(appConfig: Config = config, groups: FamilyGroup[] = []) {
       }
       deliveries.push({ url, body, headers });
       if (autoReply) {
-        const reply = await rpc('tools/call', { name: 'send_reply', arguments: { event_id: event.eventId, text: `понг ${event.data.text.slice(5)}` } });
+        const reply = await rpc('tools/call', { name: 'send_reply', arguments: { event_id: event.eventId, text: `pong ${event.data.text.slice(5)}` } });
         assert.equal(reply.result.structuredContent.state, 'sent');
       }
       return { status: 202, body: '' };
@@ -104,7 +104,7 @@ async function fixture(appConfig: Config = config, groups: FamilyGroup[] = []) {
     mode: 'webhook', url: 'https://callback.example/dot', secret: signingKey,
   } });
   const update = (id = 42) => ({ update_id: id, message: {
-    message_id: 7, date: Math.floor(now / 1000), text: 'пинг marker',
+    message_id: 7, date: Math.floor(now / 1000), text: 'ping marker',
     chat: { id: 123, type: 'private' }, from: { id: 123, is_bot: false },
   } });
   const telegram = (body: unknown = update(), secret = config.telegramSecret) => post('/telegram/webhook', body, { 'X-Telegram-Bot-Api-Secret-Token': secret });
@@ -124,12 +124,12 @@ test('HTTP ping → signed MCP event → tool reply; duplicates and restart yiel
   f.enableAutoReply();
   assert.equal((await f.telegram()).status, 200);
   assert.equal(f.queue.size, 0);
-  assert.deepEqual(f.replies, [{ chat: '123', message: 7, text: 'понг marker' }]);
+  assert.deepEqual(f.replies, [{ chat: '123', message: 7, text: 'pong marker' }]);
   await f.restart();
   assert.equal((await f.deliver()).status, 204);
-  assert.deepEqual(f.replies, [{ chat: '123', message: 7, text: 'понг marker' }]);
+  assert.deepEqual(f.replies, [{ chat: '123', message: 7, text: 'pong marker' }]);
   await f.telegram(); await f.deliver();
-  const call = () => f.rpc('tools/call', { name: 'send_reply', arguments: { event_id: 'tg_42', text: 'понг marker' } });
+  const call = () => f.rpc('tools/call', { name: 'send_reply', arguments: { event_id: 'tg_42', text: 'pong marker' } });
   const results = await Promise.all([call(), call()]);
   assert.equal(results[0].result.structuredContent.state, 'sent');
   assert.equal(f.replies.length, 1);
@@ -154,7 +154,7 @@ test('unauthorized webhook, user, chat, bot, group and stale updates produce no 
 const family = { chatId: '-1001234567890123', userIds: ['456', '457'], botId: '9000', botUsername: 'family_test_bot' };
 const routeFor = (thread: number | 'group') => `regular:${family.chatId}:${thread}`;
 const familyUpdate = (f: Awaited<ReturnType<typeof fixture>>, id: number, thread = 71) => ({
-  update_id: id, message: { ...f.update(id).message, message_id: id, text: '@family_test_bot вопрос',
+  update_id: id, message: { ...f.update(id).message, message_id: id, text: '@family_test_bot question',
     chat: { id: Number(family.chatId), type: 'supergroup', is_forum: true }, from: { id: 456, is_bot: false },
     message_thread_id: thread, is_topic_message: true,
     entities: [{ type: 'mention', offset: 0, length: '@family_test_bot'.length }] },
@@ -182,7 +182,7 @@ test('the temporary webhook probe logs only owner metadata and correlates the ob
   assert.ok((await subscribeFamily(f)).result.id);
   const logger = t.mock.method(console, 'info', (_line: string) => undefined);
   const base = familyUpdate(f, 81).message;
-  const message = { ...base, text: '@family_test_bot тест', from: { ...base.from, username: 'private-user' } };
+  const message = { ...base, text: '@family_test_bot test', from: { ...base.from, username: 'private-user' } };
   const guest = { ...message, guest_query_id: 'private-guest-query' };
   const probes = [
     { update_id: 81, guest_message: guest },
@@ -230,7 +230,7 @@ test('guest-only diagnostics do not intercept regular Telegram messages', async 
   assert.ok((await subscribeFamily(f)).result.id);
   const logger = t.mock.method(console, 'info', (_line: string) => undefined);
   const regular = familyUpdate(f, 90);
-  regular.message.text = '@family_test_bot тест';
+  regular.message.text = '@family_test_bot test';
   assert.equal((await f.telegram(regular)).status, 200);
   assert.deepEqual(logger.mock.calls.map(call => JSON.parse(call.arguments[0]).code), ['BRIDGE_TELEGRAM_DELIVERY']);
   assert.equal(f.deliveries.length, 1);
@@ -243,10 +243,10 @@ test('guest probes require an exact mention and a guest query, and do not retry 
   f.deps.answerGuestProbe = async () => { attempts++; throw new Error('Ambiguous diagnostic answer'); };
   const message = { ...familyUpdate(f, 95).message, guest_query_id: 'same-guest-query' };
   await f.telegram({ update_id: 95, guest_message: message });
-  await f.telegram({ update_id: 96, guest_message: { ...message, text: '@other_bot тест' } });
-  await f.telegram({ update_id: 97, guest_message: { ...message, text: '@family_test_bot тест', guest_query_id: '' } });
+  await f.telegram({ update_id: 96, guest_message: { ...message, text: '@other_bot test' } });
+  await f.telegram({ update_id: 97, guest_message: { ...message, text: '@family_test_bot test', guest_query_id: '' } });
   assert.equal(attempts, 0);
-  const matched = { ...message, text: '@family_test_bot тест' };
+  const matched = { ...message, text: '@family_test_bot test' };
   await Promise.all([f.telegram({ update_id: 98, guest_message: matched }), f.telegram({ update_id: 99, guest_message: matched })]);
   assert.equal(attempts, 1);
   assert.equal(f.deliveries.length, 0);
@@ -268,30 +268,30 @@ test('family mentions and commands use their own subscription, topic context and
   await f.telegram();
   const first = familyUpdate(f, 43);
   assert.equal((await f.telegram(first)).status, 200);
-  const reply = () => f.rpc('tools/call', { name: 'send_reply', arguments: { event_id: 'tg_43', text: 'семейный ответ' } });
+  const reply = () => f.rpc('tools/call', { name: 'send_reply', arguments: { event_id: 'tg_43', text: 'family reply' } });
   await f.restart();
   await Promise.all([reply(), reply()]);
   await f.telegram(first);
-  assert.deepEqual(f.replies, [{ chat: family.chatId, message: 43, text: 'семейный ответ', threadId: 71 }]);
+  assert.deepEqual(f.replies, [{ chat: family.chatId, message: 43, text: 'family reply', threadId: 71 }]);
   f.advance(1);
   await f.telegram(familyUpdate(f, 44, 72));
   const followup = familyUpdate(f, 45);
   Object.assign(followup.message, {
-    text: '/ask@family_test_bot ещё вопрос',
+    text: '/ask@family_test_bot another question',
     from: { id: 457, is_bot: false },
     entities: [{ type: 'bot_command', offset: 0, length: '/ask@family_test_bot'.length }],
     reply_to_message: { ...first.message, from: { id: 456, is_bot: false } },
-    quote: { text: 'вопрос' },
+    quote: { text: 'question' },
   });
   await f.telegram(followup);
   const read = (id: number) => f.rpc('tools/call', { name: 'get_message', arguments: { event_id: `tg_${id}` } });
   const context = (await read(45)).result.structuredContent;
   assert.equal(context.thread_id, 71);
   assert.equal(context.user_id, '457');
-  assert.deepEqual(context.reply_context, { message_id: 43, user_id: '456', text: first.message.text, quote: 'вопрос' });
+  assert.deepEqual(context.reply_context, { message_id: 43, user_id: '456', text: first.message.text, quote: 'question' });
   assert.deepEqual(context.history, [{
     event_id: 'tg_43', message_id: 43, user_id: '456', text: first.message.text,
-    response: { message_id: 900, reply_to_message_id: 43, text: 'семейный ответ' },
+    response: { message_id: 900, reply_to_message_id: 43, text: 'family reply' },
   }]);
   assert.equal((await read(42)).result.structuredContent.history, undefined);
   assert.equal((await read(44)).error.code, -32602);
@@ -305,12 +305,12 @@ test('family mentions and commands use their own subscription, topic context and
     throw new Error('Ambiguous timeout in Telegram');
   };
   const replyOtherTopic = () => f.rpc('tools/call', {
-    name: 'send_reply', arguments: { event_id: 'tg_44', text: 'ответ в другой теме' },
+    name: 'send_reply', arguments: { event_id: 'tg_44', text: 'reply in another topic' },
   }, { authorization: 'Bearer topic-72-token' });
   assert.equal((await replyOtherTopic()).result.structuredContent.state, 'unknown');
   await f.restart();
   assert.equal((await replyOtherTopic()).result.structuredContent.state, 'unknown');
-  assert.deepEqual(attemptedTargets, [[family.chatId, 44, 'ответ в другой теме', 72]]);
+  assert.deepEqual(attemptedTargets, [[family.chatId, 44, 'reply in another topic', 72]]);
   f.deps.sendTelegram = sendTelegram;
   assert.deepEqual(f.deliveries.map(row => JSON.parse(row.body).data.chat_id), ['123', family.chatId, family.chatId, family.chatId]);
   assert.deepEqual(f.deliveries.map(row => [row.url, JSON.parse(row.body).data.route_key]), [
@@ -325,7 +325,7 @@ test('family mentions and commands use their own subscription, topic context and
   await f.telegram(f.update(47));
   assert.equal((await read(46)).error.code, -32602);
   assert.equal((await read(45)).error.code, -32602);
-  assert.equal((await read(47)).result.structuredContent.text, 'пинг marker');
+  assert.equal((await read(47)).result.structuredContent.text, 'ping marker');
   await f.telegram(familyUpdate(f, 48, 72));
   assert.equal(f.deliveries.at(-1)!.url, 'https://callback.example/family/72');
 });
@@ -402,7 +402,7 @@ test('family ingestion drops unverified guests, public chats, outsiders, backgro
   f.deps.isPrivateFamilyChat = async () => true;
   const originalBotMessage = { ...base.message, from: { id: 9000, is_bot: true } };
   const reply = familyUpdate(f, 52);
-  Object.assign(reply.message, { text: 'ответ боту', entities: [], reply_to_message: originalBotMessage });
+  Object.assign(reply.message, { text: 'reply to the bot', entities: [], reply_to_message: originalBotMessage });
   assert.equal((await f.telegram(reply)).status, 200);
   const outside = familyUpdate(f, 53);
   Object.assign(outside.message, { reply_to_message: { ...originalBotMessage, message_thread_id: 72 }, quote: { text: 'foreign secret' } });
@@ -881,7 +881,7 @@ test('owner access commands enroll, revoke and disable without forwarding admini
   ]) await f.telegram(update(++id, { text: '/access', ...fields }));
   assert.equal(f.adminReplies.length, 0);
   await access(`/access add-group ${publicChat}`);
-  assert.match(f.adminReplies.at(-1)!.text, /Не удалось/);
+  assert.match(f.adminReplies.at(-1)!.text, /Could not verify/);
   assert.equal(await state(), undefined);
 
   await access('/access add-group');
@@ -901,7 +901,7 @@ test('owner access commands enroll, revoke and disable without forwarding admini
   assert.equal(f.adminReplies.length, total + 1);
   assert.deepEqual((await state())?.groups[0]?.userIds, ['123']);
   await access(firstConfirm);
-  assert.match(f.adminReplies.at(-1)!.text, /устарело/);
+  assert.match(f.adminReplies.at(-1)!.text, /expired/);
   assert.equal((await state())?.groups.length, 1);
 
   await access(`/access add-group ${second}`);
@@ -909,7 +909,7 @@ test('owner access commands enroll, revoke and disable without forwarding admini
   assert.ok(secondConfirm);
   closed.delete(second);
   await access(secondConfirm);
-  assert.match(f.adminReplies.at(-1)!.text, /Не удалось/);
+  assert.match(f.adminReplies.at(-1)!.text, /Could not verify/);
   assert.equal((await state())?.groups.length, 1);
   closed.add(second);
 
@@ -941,7 +941,7 @@ test('owner access commands enroll, revoke and disable without forwarding admini
   assert.doesNotMatch(f.adminReplies.at(-1)!.text, /456/);
   assert.deepEqual((await state())?.groups.map(group => group.userIds), [['123', '456'], ['123', '678']]);
   await selectSecondUser();
-  assert.equal(f.adminReplies.at(-1)!.text, 'Изменений нет.');
+  assert.equal(f.adminReplies.at(-1)!.text, 'No changes.');
   assert.equal(f.deliveries.length, 0);
   assert.deepEqual((await schema()).result, originalSchema);
   await f.telegram(f.update(++id));
@@ -996,10 +996,10 @@ test('admin confirmation and previews stay in the confirmed private topic', asyn
   await command(1201, `/access disable ${family.chatId}`, 71);
   const confirm = f.adminReplies.at(-1)!.text.match(/\/access confirm [a-f0-9]{32}/)![0];
   await command(1202, confirm, 72);
-  assert.match(f.adminReplies.at(-1)!.text, /устарело/);
+  assert.match(f.adminReplies.at(-1)!.text, /expired/);
   await command(1203, confirm, 71);
   assert.deepEqual(f.adminReplies.map(reply => reply.threadId), [71, 72, 71]);
-  assert.match(f.adminReplies.at(-1)!.text, /отключена/);
+  assert.match(f.adminReplies.at(-1)!.text, /disabled/);
   assert.equal(f.deliveries.length, 0);
 });
 
@@ -1008,11 +1008,11 @@ test('inline access menu is scoped to the owner and topic, with one-time changes
   const third = '-1005555555555';
   const f = await fixture(config, [{ ...family, userIds: ['123', ...family.userIds] }, second]);
   f.deps.getGroupMemberProfile = async (chat, member) => {
-    if (chat === family.chatId && member === '456') return { first_name: 'Старый', username: 'known_user' };
+    if (chat === family.chatId && member === '456') return { first_name: 'Existing', username: 'known_user' };
     if (member === '457') throw new Error('lookup timed out');
   };
   f.deps.privateTopicsEnabled = async () => true;
-  f.deps.getGroupTitle = async chatId => chatId === family.chatId ? 'Семья' : undefined;
+  f.deps.getGroupTitle = async chatId => chatId === family.chatId ? 'Family' : undefined;
   f.deps.verifyGroup = async chatId => chatId === third
     ? { botId: family.botId, botUsername: family.botUsername } : undefined;
   const state = () => f.store.get<GroupAccess>('telegram-group-access');
@@ -1045,39 +1045,39 @@ test('inline access menu is scoped to the owner and topic, with one-time changes
   };
   const openGroup = async (label: string) => { await update({ text: '/access' }); await press(key(label)); };
 
-  await openGroup(`Семья (${family.chatId})`);
+  await openGroup(`Family (${family.chatId})`);
   assert.equal(f.adminReplies.at(-1)!.threadId, 71);
   assert.ok(f.acknowledged.includes(latestAck));
-  await press(key('Пользователи'));
-  assert.match(f.adminReplies.at(-1)!.text, /Старый @known_user \(ID 456\)/);
+  await press(key('Users'));
+  assert.match(f.adminReplies.at(-1)!.text, /Existing @known_user \(ID 456\)/);
   assert.match(f.adminReplies.at(-1)!.text, /ID 457/);
   const rows = () => f.adminReplies.at(-1)!.markup!.inline_keyboard as
     { text: string; url?: string; callback_data?: string }[][];
   assert.deepEqual(rows()[0], [{ text: 'ID 123', url: 'tg://user?id=123' }]);
   assert.equal(rows()[1]?.[0]?.url, 'https://t.me/known_user');
-  assert.equal(rows()[1]?.[1]?.text, 'Убрать доступ');
+  assert.equal(rows()[1]?.[1]?.text, 'Remove access');
   assert.equal(rows()[2]?.[0]?.url, 'tg://user?id=457');
   await update({ text: `/access revoke-user ${family.chatId} 123` });
   assert.deepEqual((await state())?.groups[0]!.userIds, ['123', '456', '457']);
-  await openGroup(`Семья (${family.chatId})`);
-  await press(key('Пользователи'));
-  await press(key('Назад'));
-  await press(key('Назад'));
+  await openGroup(`Family (${family.chatId})`);
+  await press(key('Users'));
+  await press(key('Back'));
+  await press(key('Back'));
   await press(key(second.chatId));
-  await press(key('Пользователи'));
+  await press(key('Users'));
   assert.match(f.adminReplies.at(-1)!.text, /678/);
   assert.doesNotMatch(f.adminReplies.at(-1)!.text, /456/);
 
-  await openGroup(`Семья (${family.chatId})`);
-  await press(key('Добавить пользователя'));
+  await openGroup(`Family (${family.chatId})`);
+  await press(key('Add user'));
   const markup = f.adminReplies.at(-1)!.markup!.keyboard as Record<string, any>[][];
   assert.equal(markup[0]![0]!.request_users.request_name, true);
   assert.equal(markup[0]![0]!.request_users.request_username, true);
   await update({ text: undefined, users_shared: {
     request_id: markup[0]![0]!.request_users.request_id, users: [{ user_id: 998 }],
   } });
-  const confirm = key('Подтвердить');
-  const cancel = key('Отмена');
+  const confirm = key('Confirm');
+  const cancel = key('Cancel');
   const repliesBefore = f.adminReplies.length;
   await press(confirm, 71, 456);
   await press(confirm, 72);
@@ -1087,67 +1087,67 @@ test('inline access menu is scoped to the owner and topic, with one-time changes
   assert.deepEqual((await state())?.groups[0]!.userIds, ['123', '456', '457']);
   await press(cancel);
   const afterCancel = f.adminReplies.length;
-  assert.match(f.adminReplies.at(-1)!.text, /отменено/);
+  assert.match(f.adminReplies.at(-1)!.text, /canceled/);
   await press(confirm);
   assert.equal(f.adminReplies.length, afterCancel);
   assert.deepEqual((await state())?.groups[0]!.userIds, ['123', '456', '457']);
 
-  await openGroup(`Семья (${family.chatId})`);
-  await press(key('Добавить пользователя'));
+  await openGroup(`Family (${family.chatId})`);
+  await press(key('Add user'));
   const pick = f.adminReplies.at(-1)!.markup!.keyboard as Record<string, any>[][];
   await update({ text: undefined, users_shared: {
-    request_id: pick[0]![0]!.request_users.request_id, users: [{ user_id: 998, first_name: 'Новая', last_name: 'Иванова', username: 'new_user' }],
+    request_id: pick[0]![0]!.request_users.request_id, users: [{ user_id: 998, first_name: 'Nora', last_name: 'Lee', username: 'new_user' }],
   } });
-  const freshConfirm = key('Подтвердить');
+  const freshConfirm = key('Confirm');
   await Promise.all([press(freshConfirm), press(freshConfirm)]);
   assert.deepEqual((await state())?.groups[0]!.userIds, ['123', '456', '457', '998']);
   assert.deepEqual((await state())?.groups[0]!.userProfiles?.['998'],
-    { first_name: 'Новая', last_name: 'Иванова', username: 'new_user' });
+    { first_name: 'Nora', last_name: 'Lee', username: 'new_user' });
   assert.deepEqual((await state())?.groups[1]!.userIds, ['678', '998']);
 
-  await openGroup(`Семья (${family.chatId})`);
-  await press(key('Пользователи'));
+  await openGroup(`Family (${family.chatId})`);
+  await press(key('Users'));
   const removeNew = () => rows().find(row => row[0]?.url === 'https://t.me/new_user')![1]!.callback_data!;
   await press(removeNew());
-  assert.match(f.adminReplies.at(-1)!.text, /Новая Иванова @new_user.*998/);
-  assert.match(f.adminReplies.at(-1)!.text, /Семья/);
-  const expired = key('Подтвердить');
+  assert.match(f.adminReplies.at(-1)!.text, /Nora Lee @new_user.*998/);
+  assert.match(f.adminReplies.at(-1)!.text, /Family/);
+  const expired = key('Confirm');
   f.advance(5 * 60_000 + 1);
   await press(expired);
   assert.ok((await state())?.groups[0]!.userIds.includes('998'));
 
-  await openGroup(`Семья (${family.chatId})`);
-  await press(key('Пользователи'));
+  await openGroup(`Family (${family.chatId})`);
+  await press(key('Users'));
   await press(removeNew());
-  const revoke = key('Подтвердить');
-  await press(key('Отмена'));
+  const revoke = key('Confirm');
+  await press(key('Cancel'));
   await press(revoke);
   assert.ok((await state())?.groups[0]!.userIds.includes('998'));
-  await openGroup(`Семья (${family.chatId})`);
-  await press(key('Пользователи'));
+  await openGroup(`Family (${family.chatId})`);
+  await press(key('Users'));
   await press(removeNew());
-  const revokeNow = key('Подтвердить');
+  const revokeNow = key('Confirm');
   await press(revokeNow);
   await press(revokeNow);
   assert.deepEqual((await state())?.groups[0]!.userIds, ['123', '456', '457']);
   assert.equal((await state())?.groups[0]!.userProfiles?.['998'], undefined);
   assert.deepEqual((await state())?.groups[1]!.userIds, ['678', '998']);
-  assert.match(f.adminReplies.at(-1)!.text, /Доступ через мост отозван/);
-  assert.match(f.adminReplies.at(-1)!.text, /Семья/);
+  assert.match(f.adminReplies.at(-1)!.text, /Bridge access revoked/);
+  assert.match(f.adminReplies.at(-1)!.text, /Family/);
   assert.doesNotMatch(f.adminReplies.at(-1)!.text, /998/);
 
   await update({ text: '/access' });
-  await press(key('Добавить группу'));
+  await press(key('Add group'));
   const picker = f.adminReplies.at(-1)!.markup!.keyboard as Record<string, any>[][];
   await update({ text: undefined, chat_shared: {
     request_id: picker[0]![0]!.request_chat.request_id, chat_id: Number(third),
   } });
   assert.match(f.adminReplies.at(-1)!.text, /-1005555555555/);
-  await press(key('Подтвердить'));
+  await press(key('Confirm'));
   assert.deepEqual((await state())?.groups[2]!.userIds, ['123']);
   await openGroup(second.chatId);
-  await press(key('Отключить группу'));
-  await press(key('Подтвердить'));
+  await press(key('Disable group'));
+  await press(key('Confirm'));
   assert.deepEqual((await state())?.groups.map(group => group.chatId), [family.chatId, third]);
   assert.equal(f.deliveries.length, 0);
   assert.equal(f.replies.length, 0);
@@ -1171,13 +1171,13 @@ test('inline access menu paginates groups and member selection', async () => {
     } });
   }
   assert.equal(buttons().some(item => item.text === '-1009'), false);
-  await press('Следующая →');
+  await press('Next →');
   await press('-1009');
-  await press('Пользователи');
+  await press('Users');
   assert.equal(buttons().some(item => item.text === 'ID 109'), false);
-  await press('Следующая →');
+  await press('Next →');
   assert.equal(buttons().some(item => item.text === 'ID 109'), true);
-  await press('← Предыдущая');
+  await press('← Previous');
   assert.equal(buttons().some(item => item.text === 'ID 100'), true);
 });
 
@@ -1242,13 +1242,13 @@ test('owner discovers exact private topics, then subscribes and replies without 
   assert.equal(f.deliveries.length, 0);
   assert.equal(f.queue.size, 0);
   for (const id of [501, 502, 503, 504]) assert.equal(await f.store.get(`event:tg_${id}`), undefined);
-  await f.telegram(probe(505, 71, 'пинг подключён'));
+  await f.telegram(probe(505, 71, 'ping connected'));
   assert.equal(f.deliveries.length, 1);
   const call = (name: string, args: object) =>
     f.rpc('tools/call', { name, arguments: { event_id: 'tg_505', ...args } });
   assert.deepEqual((await call('get_message', {})).result.structuredContent.history, []);
-  assert.equal((await call('send_reply', { text: 'понг' })).result.structuredContent.state, 'sent');
-  assert.deepEqual(f.replies, [{ chat: '123', message: 505, threadId: 71, text: 'понг' }]);
+  assert.equal((await call('send_reply', { text: 'pong' })).result.structuredContent.state, 'sent');
+  assert.deepEqual(f.replies, [{ chat: '123', message: 505, threadId: 71, text: 'pong' }]);
 });
 
 test('route discovery rechecks group access and expiry and excludes background, guests and unclear topics', async () => {
@@ -1261,7 +1261,7 @@ test('route discovery rechecks group access and expiry and excludes background, 
   const update = (id: number, chat = group.chatId, threadId = 71) => {
     const base = familyUpdate(f, id, threadId);
     return { ...base, message: {
-      ...base.message, chat: { ...base.message.chat, id: Number(chat), title: 'Семья' }, from: { id: 123, is_bot: false },
+      ...base.message, chat: { ...base.message.chat, id: Number(chat), title: 'Family' }, from: { id: 123, is_bot: false },
     } };
   };
   const list = async () => (await f.rpc('tools/call', { name: 'list_unsubscribed_routes', arguments: {} })).result.structuredContent.routes;
@@ -1286,10 +1286,10 @@ test('route discovery rechecks group access and expiry and excludes background, 
   const first = update(602);
   const command = '/connect@family_test_bot';
   await f.telegram({ ...first, message: {
-    ...first.message, text: `${command} Группа`, entities: [{ type: 'bot_command', offset: 0, length: command.length }],
+    ...first.message, text: `${command} Group`, entities: [{ type: 'bot_command', offset: 0, length: command.length }],
   } });
-  assert.equal((await list())[0].chat_title, 'Семья');
-  assert.equal((await list())[0].label, 'Группа');
+  assert.equal((await list())[0].chat_title, 'Family');
+  assert.equal((await list())[0].label, 'Group');
   f.advance(1000);
   await f.telegram(update(603, second.chatId, 72));
   assert.deepEqual((await list()).map((route: { event_arguments: unknown }) => route.event_arguments),
@@ -1387,34 +1387,34 @@ test('one Telegram topic receives progress and final replies with per-key dedupl
   const started = new Promise<void>(resolve => { markStarted = resolve; });
   const resumed = new Promise<void>(resolve => { finish = resolve; });
   f.deps.sendTelegram = async (...args) => {
-    if (args[2] === 'Сейчас посмотрю') {
+    if (args[2] === "I'll take a look") {
       markStarted();
       await resumed;
     }
-    return (await original(...args)) + (args[2] === 'Итог' ? 1 : 0);
+    return (await original(...args)) + (args[2] === 'Final answer' ? 1 : 0);
   };
-  const pending = call('progress-1', 'Сейчас посмотрю');
+  const pending = call('progress-1', "I'll take a look");
   await started;
   try {
-    const repeated = await call('progress-1', 'Сейчас посмотрю');
+    const repeated = await call('progress-1', "I'll take a look");
     assert.equal(repeated.result.structuredContent.state, 'sending');
-    assert.equal((await call('progress-1', 'Другой текст')).error.code, -32602);
+    assert.equal((await call('progress-1', 'Different text')).error.code, -32602);
   } finally {
     finish();
   }
   assert.equal((await pending).result.structuredContent.state, 'sent');
   for (const extra of [{ chat_id: '-456' }, { route_key: routeFor(72) }, { thread_id: 72 }]) {
-    assert.equal((await call('final', 'Утечка', extra)).error.code, -32602);
+    assert.equal((await call('final', 'Leak', extra)).error.code, -32602);
   }
-  assert.equal((await call('final', 'Итог')).result.structuredContent.state, 'sent');
+  assert.equal((await call('final', 'Final answer')).result.structuredContent.state, 'sent');
   await f.restart();
   await f.telegram(incoming);
-  assert.equal((await call('progress-1', 'Сейчас посмотрю')).result.structuredContent.message_id, 900);
-  const repeatedFinal = (await call('final', 'Итог')).result.structuredContent;
+  assert.equal((await call('progress-1', "I'll take a look")).result.structuredContent.message_id, 900);
+  const repeatedFinal = (await call('final', 'Final answer')).result.structuredContent;
   assert.deepEqual(repeatedFinal, { event_id: 'tg_1201', reply_id: 'final', state: 'sent', message_id: 901 });
   assert.deepEqual(f.replies, [
-    { chat: family.chatId, message: 1201, text: 'Сейчас посмотрю', threadId: 71 },
-    { chat: family.chatId, message: 1201, text: 'Итог', threadId: 71 },
+    { chat: family.chatId, message: 1201, text: "I'll take a look", threadId: 71 },
+    { chat: family.chatId, message: 1201, text: 'Final answer', threadId: 71 },
   ]);
   assert.equal(f.deliveries.length, 1);
 
@@ -1422,12 +1422,12 @@ test('one Telegram topic receives progress and final replies with per-key dedupl
   await f.telegram(familyUpdate(f, 1202));
   const read = await f.rpc('tools/call', { name: 'get_message', arguments: { event_id: 'tg_1202' } });
   assert.deepEqual(read.result.structuredContent.history[0].response, {
-    message_id: 901, reply_to_message_id: 1201, text: 'Итог',
+    message_id: 901, reply_to_message_id: 1201, text: 'Final answer',
   });
-  assert.doesNotMatch(JSON.stringify(read), /Сейчас посмотрю/);
+  assert.doesNotMatch(JSON.stringify(read), /I'll take a look/);
   const stored = await f.store.get<Message>('event:tg_1201');
   assert.equal(stored?.replies?.find(reply => reply.id === 'progress-1')?.text, undefined);
-  assert.equal(stored?.replies?.find(reply => reply.id === 'final')?.text, 'Итог');
+  assert.equal(stored?.replies?.find(reply => reply.id === 'final')?.text, 'Final answer');
 });
 
 test('an unknown explicit reply is not resent and leaves other keys available', async () => {
@@ -1438,24 +1438,24 @@ test('an unknown explicit reply is not resent and leaves other keys available', 
   const attempts: string[] = [];
   f.deps.sendTelegram = async (...args) => {
     attempts.push(args[2]);
-    if (args[2] === 'проверю') throw new Error('Telegram response lost');
+    if (args[2] === 'I will check') throw new Error('Telegram response lost');
     return original(...args);
   };
-  const call = (reply_id: unknown, text = 'итог') => f.rpc('tools/call', {
+  const call = (reply_id: unknown, text = 'final answer') => f.rpc('tools/call', {
     name: 'send_reply', arguments: { event_id: 'tg_42', reply_id, text },
   });
   for (const id of ['', null, 'spaces here', 'a'.repeat(65), 'future\n', '../route']) {
     assert.equal((await call(id)).error.code, -32602);
   }
-  assert.equal((await call('progress-1', 'проверю')).result.structuredContent.state, 'unknown');
+  assert.equal((await call('progress-1', 'I will check')).result.structuredContent.state, 'unknown');
   assert.equal((await call('final')).result.structuredContent.state, 'sent');
-  assert.equal((await call('progress-1', 'проверю')).result.structuredContent.state, 'unknown');
-  assert.equal((await call('progress-1', 'не проверю')).error.code, -32602);
+  assert.equal((await call('progress-1', 'I will check')).result.structuredContent.state, 'unknown');
+  assert.equal((await call('progress-1', 'I will not check')).error.code, -32602);
   for (const id of ['progress-2', 'progress-3']) {
     assert.equal((await call(id, id)).result.structuredContent.state, 'sent');
   }
   assert.equal((await call('progress-4')).error.code, -32602);
-  assert.deepEqual(attempts, ['проверю', 'итог', 'progress-2', 'progress-3']);
+  assert.deepEqual(attempts, ['I will check', 'final answer', 'progress-2', 'progress-3']);
 });
 
 test('preexisting unkeyed reply keeps its receipt and conflict behavior after a keyed send', async () => {
@@ -1463,17 +1463,17 @@ test('preexisting unkeyed reply keeps its receipt and conflict behavior after a 
   assert.ok((await f.subscribe()).result.id);
   await f.telegram();
   await f.store.change<Message, void>('event:tg_42', current => ({
-    value: { ...current!, reply: { state: 'sent', hash: hash('старый ответ'), startedAt: f.deps.now(), messageId: 765 } },
+    value: { ...current!, reply: { state: 'sent', hash: hash('old reply'), startedAt: f.deps.now(), messageId: 765 } },
     result: undefined,
   }));
   const call = (text: string, reply_id?: string) => f.rpc('tools/call', {
     name: 'send_reply', arguments: { event_id: 'tg_42', text, reply_id },
   });
   const original = { event_id: 'tg_42', state: 'sent', message_id: 765 };
-  assert.deepEqual((await call('старый ответ')).result.structuredContent, original);
-  assert.equal((await call('другой текст')).error.code, -32602);
-  assert.equal((await call('дополнение', 'final')).result.structuredContent.state, 'sent');
-  assert.deepEqual((await call('старый ответ')).result.structuredContent, original);
+  assert.deepEqual((await call('old reply')).result.structuredContent, original);
+  assert.equal((await call('different text')).error.code, -32602);
+  assert.equal((await call('follow-up', 'final')).result.structuredContent.state, 'sent');
+  assert.deepEqual((await call('old reply')).result.structuredContent, original);
   assert.equal(f.replies.length, 1);
 });
 
@@ -1712,12 +1712,12 @@ test('a lone group bot mention resolves the earlier cedar reply separately from 
   const key = `subscription:${routeFor(71)}`;
   const existing = await f.store.get<Subscription>(key);
   const source = familyUpdate(f, 1901);
-  source.message.text = 'кедр';
+  source.message.text = 'cedar';
   source.message.entities = [];
   await f.telegram(source); // A regular group message is not stored in history.
   f.advance(1);
   const newer = familyUpdate(f, 1902);
-  newer.message.text = '@family_test_bot сосна';
+  newer.message.text = '@family_test_bot pine';
   await f.telegram(newer);
   f.advance(1);
   const mention = familyUpdate(f, 1903);
@@ -1728,7 +1728,7 @@ test('a lone group bot mention resolves the earlier cedar reply separately from 
   assert.equal(event.name, 'telegram.message.received');
   assert.equal(event.data.text, '@family_test_bot');
   assert.equal(event.data.has_reply_context, true);
-  assert.doesNotMatch(f.deliveries[1]!.body, /кедр|сосна|reply_context":\s*\{/);
+  assert.doesNotMatch(f.deliveries[1]!.body, /cedar|pine|reply_context":\s*\{/);
   assert.equal(await f.store.get('event:tg_1901'), undefined);
   assert.deepEqual(await f.store.get<Subscription>(key), existing);
 
@@ -1745,14 +1745,14 @@ test('a lone group bot mention resolves the earlier cedar reply separately from 
 
   const read = (await f.rpc('tools/call', { name: 'get_message', arguments: { event_id: event.eventId } })).result;
   assert.deepEqual(JSON.parse(read.content[0].text), read.structuredContent);
-  assert.deepEqual(read.structuredContent.reply_context, { message_id: 1901, user_id: '456', text: 'кедр' });
-  assert.deepEqual(read.structuredContent.history.map((entry: Message) => entry.text), ['@family_test_bot сосна']);
+  assert.deepEqual(read.structuredContent.reply_context, { message_id: 1901, user_id: '456', text: 'cedar' });
+  assert.deepEqual(read.structuredContent.history.map((entry: Message) => entry.text), ['@family_test_bot pine']);
 });
 
 test('unavailable reply references omit the hint and never expose their text', async () => {
   const f = await fixture(config, [family]);
   assert.ok((await subscribeFamily(f)).result.id);
-  const source = { ...familyUpdate(f, 1920).message, text: 'скрытый кедр' };
+  const source = { ...familyUpdate(f, 1920).message, text: 'hidden cedar' };
   for (const [id, reference] of [
     [1921, undefined], [1922, { ...source, message_thread_id: 72 }],
     [1923, { ...source, from: { id: 123456789, is_bot: false } }],
@@ -1762,10 +1762,10 @@ test('unavailable reply references omit the hint and never expose their text', a
     const webhook = f.deliveries.at(-1)!;
     assert.equal(JSON.parse(webhook.body).data.event_id, `tg_${id}`);
     assert.equal(JSON.parse(webhook.body).data.has_reply_context, undefined);
-    assert.doesNotMatch(webhook.body, /скрытый кедр/);
+    assert.doesNotMatch(webhook.body, /hidden cedar/);
     const read = (await f.rpc('tools/call', { name: 'get_message', arguments: { event_id: `tg_${id}` } })).result;
     assert.equal(read.structuredContent.reply_context, undefined);
-    assert.doesNotMatch(JSON.stringify(read), /скрытый кедр/);
+    assert.doesNotMatch(JSON.stringify(read), /hidden cedar/);
   }
 
   const queued = familyUpdate(f, 1924);
@@ -1782,10 +1782,10 @@ test('unavailable reply references omit the hint and never expose their text', a
   const webhook = f.deliveries.at(-1)!;
   assert.equal(JSON.parse(webhook.body).data.event_id, 'tg_1924');
   assert.equal(JSON.parse(webhook.body).data.has_reply_context, undefined);
-  assert.doesNotMatch(webhook.body, /скрытый кедр/);
+  assert.doesNotMatch(webhook.body, /hidden cedar/);
   const read = (await f.rpc('tools/call', { name: 'get_message', arguments: { event_id: 'tg_1924' } })).result;
   assert.equal(read.structuredContent.reply_context, undefined);
-  assert.doesNotMatch(JSON.stringify(read), /скрытый кедр/);
+  assert.doesNotMatch(JSON.stringify(read), /hidden cedar/);
 });
 
 test('legacy add-by-ID buttons and pending confirmations cannot enroll users or remove the owner', async () => {
@@ -1810,7 +1810,7 @@ test('legacy add-by-ID buttons and pending confirmations cannot enroll users or 
       result: undefined,
     }));
     await webhook(updateId, `/access confirm ${token}`);
-    assert.match(f.adminReplies.at(-1)!.text, /недоступна/);
+    assert.match(f.adminReplies.at(-1)!.text, /unavailable/);
     assert.deepEqual((await state())?.groups[0]?.userIds, ['123', '456']);
   }
 });

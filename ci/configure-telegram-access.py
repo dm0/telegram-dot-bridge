@@ -11,7 +11,7 @@ import urllib.request
 import warnings
 
 
-ACCESS = {"command": "access", "description": "Управление доступом"}
+ACCESS = {"command": "access", "description": "Manage access"}
 COMMANDS_BUTTON = {"type": "commands"}
 
 
@@ -31,11 +31,11 @@ def telegram_api(token):
             with urllib.request.urlopen(request, timeout=15) as response:
                 result = json.load(response)
         except urllib.error.HTTPError as error:
-            raise TelegramError(f"{method}: Telegram вернул HTTP {error.code}.") from None
+            raise TelegramError(f"{method}: Telegram returned HTTP {error.code}.") from None
         except (OSError, ValueError):
-            raise TelegramError(f"{method}: не удалось получить ответ от Telegram.") from None
+            raise TelegramError(f"{method}: Could not get a response from Telegram.") from None
         if result.get("ok") is not True:
-            raise TelegramError(f"{method}: Telegram отклонил запрос.")
+            raise TelegramError(f"{method}: Telegram rejected the request.")
         return result["result"]
     return call
 
@@ -43,7 +43,7 @@ def telegram_api(token):
 def install(call, chat_id, language_code=None, replace_web_app=False):
     chat = call("getChat", chat_id=chat_id)
     if chat.get("type") != "private" or chat.get("id") != chat_id:
-        raise TelegramError("ID должен совпадать с личным чатом владельца.")
+        raise TelegramError("The ID must match the owner's private chat.")
     owner_scope = {"type": "chat", "chat_id": chat_id}
     target = {"scope": owner_scope}
     if language_code:
@@ -53,7 +53,7 @@ def install(call, chat_id, language_code=None, replace_web_app=False):
     menu = call("getChatMenuButton", chat_id=chat_id)
     inherited_menu = call("getChatMenuButton") if menu.get("type") == "default" else menu
     if inherited_menu.get("type") == "web_app" and not replace_web_app:
-        raise TelegramError("В этой личке используется меню веб-приложения. Пункт доступа не установлен.")
+        raise TelegramError("This private chat uses a web app menu. The access command was not installed.")
 
     existing = commands
     if not existing:
@@ -75,7 +75,7 @@ def install(call, chat_id, language_code=None, replace_web_app=False):
     if all(item["command"] != ACCESS["command"] for item in updated):
         updated.append(ACCESS)
     if len(updated) > 100:
-        raise TelegramError("Telegram допускает до 100 команд. Пункт доступа не установлен.")
+        raise TelegramError("Telegram allows up to 100 commands. The access command was not installed.")
     if commands != updated:
         call("setMyCommands", **target, commands=updated)
     if menu != COMMANDS_BUTTON:
@@ -85,27 +85,27 @@ def install(call, chat_id, language_code=None, replace_web_app=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--admin-user-id", required=True, type=int, help="TELEGRAM_ADMIN_USER_ID")
-    parser.add_argument("--language-code", help="Необязательный двухбуквенный код языка Telegram")
-    parser.add_argument("--replace-web-app-menu", action="store_true", help="Заменить кнопку веб-приложения только в этой личке")
+    parser.add_argument("--language-code", help="Optional two-letter Telegram language code")
+    parser.add_argument("--replace-web-app-menu", action="store_true", help="Replace the web app button in this private chat only")
     args = parser.parse_args()
     if not 0 < args.admin_user_id < 2 ** 52:
-        parser.error("--admin-user-id должен быть положительным ID пользователя")
+        parser.error("--admin-user-id must be a positive user ID")
     if args.language_code is not None and not re.fullmatch(r"[a-z]{2}", args.language_code):
-        parser.error("--language-code должен состоять из двух строчных латинских букв")
+        parser.error("--language-code must be two lowercase ASCII letters")
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", getpass.GetPassWarning)
-            token = getpass.getpass("Токен Telegram-бота: ").strip()
+            token = getpass.getpass("Telegram bot token: ").strip()
         if not re.fullmatch(r"[1-9][0-9]*:[A-Za-z0-9_-]+", token):
-            raise TelegramError("Некорректный формат токена.")
+            raise TelegramError("Invalid token format.")
         install(telegram_api(token), args.admin_user_id, args.language_code, args.replace_web_app_menu)
     except getpass.GetPassWarning:
-        print("Запустите скрипт из терминала с поддержкой скрытого ввода.", file=sys.stderr)
+        print("Run this script in a terminal that supports hidden input.", file=sys.stderr)
         return 1
     except (TelegramError, EOFError, KeyboardInterrupt) as error:
-        print(f"Настройка не завершена. {error}", file=sys.stderr)
+        print(f"Setup failed. {error}", file=sys.stderr)
         return 1
-    print("Команда access настроена только в указанной личке.")
+    print("The access command was configured only in the specified private chat.")
     return 0
 
 

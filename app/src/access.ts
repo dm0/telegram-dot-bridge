@@ -31,8 +31,8 @@ const pageNumber = (raw?: string) => raw && /^\d+$/.test(raw) && Number.isSafeIn
 
 function navigationButtons(length: number, page: number, args: string[]) {
   const buttons: Button[] = [];
-  if (page > 0) buttons.push(button('← Предыдущая', ...args, String(page - 1)));
-  if ((page + 1) * MENU_PAGE_SIZE < length) buttons.push(button('Следующая →', ...args, String(page + 1)));
+  if (page > 0) buttons.push(button('← Previous', ...args, String(page - 1)));
+  if ((page + 1) * MENU_PAGE_SIZE < length) buttons.push(button('Next →', ...args, String(page + 1)));
   return buttons;
 }
 const readAccess = async (store: Store): Promise<GroupAccess> => await store.get<GroupAccess>(KEY) ?? { groups: [] };
@@ -44,9 +44,9 @@ const validId = (value: string | undefined, group: boolean): value is string => 
   (group ? /^-[1-9]\d*$/.test(value) : /^[1-9]\d*$/.test(value)) && Number.isSafeInteger(Number(value));
 const removeKeyboard = { remove_keyboard: true };
 const labels: Record<Action, string> = {
-  'add-group': 'Добавить группу', disable: 'Отключить группу', 'add-user': 'Допустить пользователя', 'revoke-user': 'Отозвать допуск',
+  'add-group': 'Add group', disable: 'Disable group', 'add-user': 'Grant access', 'revoke-user': 'Revoke access',
 };
-const help = 'Группы и доступ\n/access users CHAT_ID\n/access add-group [CHAT_ID]\n/access disable CHAT_ID\n/access add-user CHAT_ID\n/access revoke-user CHAT_ID USER_ID';
+const help = 'Group access\n/access users CHAT_ID\n/access add-group [CHAT_ID]\n/access disable CHAT_ID\n/access add-user CHAT_ID\n/access revoke-user CHAT_ID USER_ID';
 
 export async function handleAccess(update: Record<string, any>, config: Config, deps: Dependencies) {
   const callback = update.callback_query;
@@ -131,13 +131,13 @@ export async function handleAccess(update: Record<string, any>, config: Config, 
     const rows = userIds.map((userId, index) => {
       const username = profiles[index]?.username;
       const row: Button[] = [{ text: names[index]!.slice(0, 64), url: username ? `https://t.me/${username}` : `tg://user?id=${userId}` }];
-      if (userId !== config.adminUserId) row.push(button('Убрать доступ', 'revoke-user', group.chatId, userId, String(page)));
+      if (userId !== config.adminUserId) row.push(button('Remove access', 'revoke-user', group.chatId, userId, String(page)));
       return row;
     });
     const navigation = navigationButtons(group.userIds.length, page, ['list-users', group.chatId]);
     if (navigation.length) rows.push(navigation);
-    rows.push([button('Назад', 'group', group.chatId)]);
-    await sendMenu([notice, title, names.join('\n') || 'Список пуст.'].filter(Boolean).join('\n'), rows, menuRevision);
+    rows.push([button('Back', 'group', group.chatId)]);
+    await sendMenu([notice, title, names.join('\n') || 'No users.'].filter(Boolean).join('\n'), rows, menuRevision);
   }
 
   const saveFlow = (next: Flow) => store.change<GroupAccess, boolean>(KEY, current => {
@@ -156,36 +156,36 @@ export async function handleAccess(update: Record<string, any>, config: Config, 
       }
       return { value: { groups: current.groups, revision }, result: true };
     });
-    if (cancelled) await send('Изменение отменено.');
+    if (cancelled) await send('Change canceled.');
     return true;
   }
   if (verb === 'confirm') {
     if (args.length !== 2 || !id || flow?.kind !== 'confirm' || !equal(flow.token, id)) {
-      await send('Подтверждение устарело или не подходит к этой команде. Начните заново через /access.');
+      await send('This confirmation has expired or does not match the command. Open /access again.');
       return true;
     }
     const change = flow.change;
     if ((change.action === 'add-user' && change.selected !== true) ||
         (change.action === 'revoke-user' && change.userId === config.adminUserId)) {
-      await send('Операция недоступна. Откройте /access заново.');
+      await send('This action is unavailable. Open /access again.');
       return true;
     }
     const bot = change.action === 'add-group' ? await deps.verifyGroup?.(change.groupId).catch(() => undefined) : undefined;
     const result = await store.change<GroupAccess, { text: string; group?: FamilyGroup; revision?: number }>(KEY, current => {
       const pending = current?.flow;
       if (!current || (callbackKey && (current.revision ?? 0) !== revision) || pending?.kind !== 'confirm' || pending.expiresAt <= deps.now() ||
-          !sameLocation(pending, location) || !equal(pending.token, id)) return { value: undefined, result: { text: 'Подтверждение устарело.' } };
+          !sameLocation(pending, location) || !equal(pending.token, id)) return { value: undefined, result: { text: 'Confirmation expired.' } };
       const existing = current.groups.find(group => group.chatId === change.groupId);
       let groups = current.groups;
-      let text = 'Изменений нет.';
+      let text = 'No changes.';
       if (change.action === 'add-group' && !bot) {
-        text = 'Не удалось подтвердить, что группа закрыта и бот состоит в ней.';
+        text = 'Could not verify that the group is private and the bot is a member.';
       } else if (change.action === 'add-group' && !existing && bot) {
         groups = [...groups, { chatId: change.groupId, userIds: [location.owner], ...bot }];
-        text = `Группа ${change.groupId} добавлена. Доступ есть у владельца.`;
+        text = `Group ${change.groupId} added. The owner has access.`;
       } else if (change.action === 'disable' && existing) {
         groups = groups.filter(group => group.chatId !== change.groupId);
-        text = `Группа ${change.groupId} отключена.`;
+        text = `Group ${change.groupId} disabled.`;
       } else if (existing && change.userId) {
         const userId = change.userId;
         const userIds = change.action === 'add-user' ? [...new Set([...existing.userIds, userId])]
@@ -199,9 +199,9 @@ export async function handleAccess(update: Record<string, any>, config: Config, 
           groups = groups.map(group => group === existing ? updated : group);
           if (change.action === 'revoke-user') {
             const revision = (current.revision ?? 0) + 1;
-            return { value: { groups, revision }, result: { text: 'Доступ через мост отозван.', group: updated, revision } };
+            return { value: { groups, revision }, result: { text: 'Bridge access revoked.', group: updated, revision } };
           }
-          text = `Группа ${change.groupId}. Допущен ${profileLabel(userId, userProfiles[userId])}.`;
+          text = `Group ${change.groupId} granted access to ${profileLabel(userId, userProfiles[userId])}.`;
         }
       }
       return {
@@ -221,18 +221,18 @@ export async function handleAccess(update: Record<string, any>, config: Config, 
     const rows = visible.map(item => [item]);
     const navigation = navigationButtons(state.groups.length, page, ['groups']);
     if (navigation.length) rows.push(navigation);
-    rows.push([button('Добавить группу', 'add-group')]);
-    await sendMenu(state.groups.length ? 'Доступ к группам' : 'Группы пока не настроены.', rows);
+    rows.push([button('Add group', 'add-group')]);
+    await sendMenu(state.groups.length ? 'Group access' : 'No groups configured.', rows);
     return true;
   }
 
   const group = state.groups.find(item => item.chatId === id);
   if (callbackKey && verb === 'group') {
     if (group) await sendMenu(await displayName(group), [
-      [button('Пользователи', 'list-users', group.chatId, '0')],
-      [button('Добавить пользователя', 'add-user', group.chatId)],
-      [button('Отключить группу', 'disable', group.chatId)],
-      [button('Назад', 'groups', user ?? '0')],
+      [button('Users', 'list-users', group.chatId, '0')],
+      [button('Add user', 'add-user', group.chatId)],
+      [button('Disable group', 'disable', group.chatId)],
+      [button('Back', 'groups', user ?? '0')],
     ]);
     return true;
   }
@@ -240,7 +240,7 @@ export async function handleAccess(update: Record<string, any>, config: Config, 
   if ((callbackKey && (verb === 'list-users' || verb === 'remove-users')) ||
       (matched && verb === 'users' && args.length === 2)) {
     if (group) await showUsers(group, callbackKey ? pageNumber(user) : 0);
-    else if (matched) await send('Группа не настроена.');
+    else if (matched) await send('This group is not configured.');
     return true;
   }
 
@@ -251,10 +251,10 @@ export async function handleAccess(update: Record<string, any>, config: Config, 
       const requestId = randomInt(1, 2 ** 31 - 1);
       if (!await saveFlow({ ...location, kind: 'pick', requestId, action: verb, groupId: id, expiresAt: now + FLOW_TTL })) return true;
       const button = verb === 'add-group'
-        ? { text: 'Выбрать закрытую группу', request_chat: { request_id: requestId, chat_is_channel: false, chat_has_username: false, bot_is_member: true } }
-        : { text: 'Выбрать пользователя', request_users: { request_id: requestId, user_is_bot: false, max_quantity: 1, request_name: true, request_username: true } };
-      await send(verb === 'add-group' ? 'Выберите группу или введите /access add-group CHAT_ID.'
-        : `Выберите пользователя для ${id} кнопкой Telegram.`,
+        ? { text: 'Choose a private group', request_chat: { request_id: requestId, chat_is_channel: false, chat_has_username: false, bot_is_member: true } }
+        : { text: 'Choose a user', request_users: { request_id: requestId, user_is_bot: false, max_quantity: 1, request_name: true, request_username: true } };
+      await send(verb === 'add-group' ? 'Choose a group or enter /access add-group CHAT_ID.'
+        : `Use the Telegram picker to choose a user for ${id}.`,
       { keyboard: [[button]], one_time_keyboard: true, resize_keyboard: true });
       return true;
     }
@@ -285,7 +285,7 @@ export async function handleAccess(update: Record<string, any>, config: Config, 
     return true;
   }
   if (change.action === 'add-group' && !await deps.verifyGroup?.(change.groupId).catch(() => undefined)) {
-    await send('Не удалось подтвердить, что группа закрыта и бот состоит в ней.', removeKeyboard);
+    await send('Could not verify that the group is private and the bot is a member.', removeKeyboard);
     return true;
   }
   const selectedGroup = state.groups.find(group => group.chatId === change!.groupId);
@@ -297,8 +297,8 @@ export async function handleAccess(update: Record<string, any>, config: Config, 
   const token = randomBytes(16).toString('hex');
   const prepared = await saveFlow({ ...location, kind: 'confirm', token, change, expiresAt: now + FLOW_TTL });
   if (prepared) {
-    await sendMenu(`${labels[change.action]}\nГруппа: ${title}${change.userId ? '\nПользователь: ' + profileLabel(change.userId, profile) : ''}${change.action === 'revoke-user' ? '\nУчастник останется в группе Telegram.' : ''}\nПодтвердите в течение пяти минут в этом же чате и топике. Запасная команда:\n/access confirm ${token}`, [
-      [button('Подтвердить', 'confirm', token), button('Отмена', 'cancel', token)],
+    await sendMenu(`${labels[change.action]}\nGroup: ${title}${change.userId ? '\nUser: ' + profileLabel(change.userId, profile) : ''}${change.action === 'revoke-user' ? '\nThe user will remain in the Telegram group.' : ''}\nConfirm within five minutes in this chat and topic. You can also use this command.\n/access confirm ${token}`, [
+      [button('Confirm', 'confirm', token), button('Cancel', 'cancel', token)],
     ]);
   }
   return true;

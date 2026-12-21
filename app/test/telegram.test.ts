@@ -21,7 +21,7 @@ test('Telegram API confirms family chat privacy and targets the original chat, t
     }
     assert.ok(url.endsWith('/sendMessage'));
     assert.deepEqual(request, {
-      chat_id: groupId, text: 'ответ семье', ...(request.text === 'ответ семье' ? { message_thread_id: 71 } : { text: 'ответ в General' }),
+      chat_id: groupId, text: 'reply to the family', ...(request.text === 'reply to the family' ? { message_thread_id: 71 } : { text: 'reply in General' }),
       reply_parameters: { message_id: 104, allow_sending_without_reply: false },
       link_preview_options: { is_disabled: true },
     });
@@ -31,8 +31,8 @@ test('Telegram API confirms family chat privacy and targets the original chat, t
   activeUsernames = [];
   assert.equal(await dependencies.isPrivateFamilyChat!(groupId, 71), true);
   assert.equal(await dependencies.isPrivateFamilyChat!(groupId, null), false);
-  assert.equal(await dependencies.sendTelegram(groupId, 104, 'ответ семье', 71), 105);
-  assert.equal(await dependencies.sendTelegram(groupId, 104, 'ответ в General', 1), 105);
+  assert.equal(await dependencies.sendTelegram(groupId, 104, 'reply to the family', 71), 105);
+  assert.equal(await dependencies.sendTelegram(groupId, 104, 'reply in General', 1), 105);
   await assert.rejects(dependencies.sendTelegram('840', 104, 'blocked'));
   assert.equal(requests, 5);
 });
@@ -49,11 +49,11 @@ test('diagnostic replies use the guest query or the original regular topic with 
   await telegram.sendGroupProbe!(chatId, 12, 71);
   assert.deepEqual(calls, [
     { method: 'answerGuestQuery', body: { guest_query_id: 'opaque-query', result: {
-      type: 'article', id: 'guest-diagnostics', title: 'Тест: получен guest_message',
-      input_message_content: { message_text: 'Тест: получен guest_message' },
+      type: 'article', id: 'guest-diagnostics', title: 'Test received guest_message',
+      input_message_content: { message_text: 'Test received guest_message' },
     } } },
     { method: 'getChat', body: { chat_id: chatId } },
-    { method: 'sendMessage', body: { chat_id: chatId, message_thread_id: 71, text: 'Тест: получен message',
+    { method: 'sendMessage', body: { chat_id: chatId, message_thread_id: 71, text: 'Test received message',
       reply_parameters: { message_id: 12, allow_sending_without_reply: false },
     } },
   ]);
@@ -128,14 +128,14 @@ test('inline admin responses acknowledge the callback and send the keyboard in t
       ? { id: 9000, is_bot: true, has_topics_enabled: true }
       : method === 'sendMessage' ? { message_id: 19 } : true });
   });
-  const keyboard = { inline_keyboard: [[{ text: 'Назад', callback_data: 'access:000000000000000000000000:0' }]] };
+  const keyboard = { inline_keyboard: [[{ text: 'Back', callback_data: 'access:000000000000000000000000:0' }]] };
   await telegram.answerAdminCallback!('callback');
-  await telegram.sendAdmin!(18, 'Доступ к группам', 71, keyboard);
+  await telegram.sendAdmin!(18, 'Group access', 71, keyboard);
   assert.deepEqual(calls, [
     { method: 'answerCallbackQuery', body: { callback_query_id: 'callback' } },
     { method: 'getMe', body: {} },
     { method: 'sendMessage', body: {
-      chat_id: '123', text: 'Доступ к группам', message_thread_id: 71, reply_markup: keyboard,
+      chat_id: '123', text: 'Group access', message_thread_id: 71, reply_markup: keyboard,
       reply_parameters: { message_id: 18, allow_sending_without_reply: false },
     } },
   ]);
@@ -160,17 +160,17 @@ test('subscribed Telegram sends pass the saved topic without reply parameters', 
 
 test('member profile lookup uses the exact group and user and tolerates missing metadata', async () => {
   const calls: unknown[] = [];
-  let member: Record<string, unknown> = { id: 456, first_name: 'Профиль\n', username: 'name_user' };
+  let member: Record<string, unknown> = { id: 456, first_name: 'Profile\n', username: 'name_user' };
   const telegram = telegramTransport({ adminUserId: '123' }, '9000:test-token', async (url, init) => {
     assert.ok(String(url).endsWith('/getChatMember'));
     assert.ok(init?.signal instanceof AbortSignal);
     calls.push(JSON.parse(init?.body as string));
     return Response.json({ ok: true, result: { status: 'member', user: member } });
   });
-  assert.deepEqual(await telegram.getGroupMemberProfile!('-1001234', '456'), { first_name: 'Профиль', username: 'name_user' });
+  assert.deepEqual(await telegram.getGroupMemberProfile!('-1001234', '456'), { first_name: 'Profile', username: 'name_user' });
   member = { id: 456, username: 'bad/path' };
   assert.equal(await telegram.getGroupMemberProfile!('-1001234', '456'), undefined);
-  member = { id: 999, first_name: 'Чужой' };
+  member = { id: 999, first_name: 'Other user' };
   assert.equal(await telegram.getGroupMemberProfile!('-1001234', '456'), undefined);
   assert.deepEqual(calls, Array.from({ length: 3 }, () => ({ chat_id: '-1001234', user_id: 456 })));
 });
@@ -185,9 +185,9 @@ test('a rejected profile link falls back to the visible names and working access
     if (copies.length === 1) return Response.json({ ok: false, description: 'Bad Request: BUTTON_USER_INVALID' }, { status: 400 });
     return Response.json({ ok: true, result: { message_id: 63 } });
   });
-  const remove = { text: 'Убрать доступ', callback_data: 'access:00112233445566778899aabb:0' };
-  await telegram.sendAdmin!(7, 'Группа\nИмя (ID 456)', undefined, {
-    inline_keyboard: [[{ text: 'Имя', url: 'tg://user?id=456' }, remove]],
+  const remove = { text: 'Remove access', callback_data: 'access:00112233445566778899aabb:0' };
+  await telegram.sendAdmin!(7, 'Group\nName (ID 456)', undefined, {
+    inline_keyboard: [[{ text: 'Name', url: 'tg://user?id=456' }, remove]],
   });
   assert.equal(copies.length, 2);
   assert.equal(copies[1]?.text, copies[0]?.text);

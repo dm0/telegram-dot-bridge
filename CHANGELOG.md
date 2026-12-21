@@ -7,6 +7,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- License the repository under the MIT License.
+
+### Changed
+
+- Use English throughout the documentation, Telegram access menu, OAuth consent page, and setup script.
+- Use `@bot_username test` for the opt-in guest diagnostics probe.
+
 ## [0.10.0] - 2026-12-17
 
 ### Changed
