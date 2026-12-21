@@ -16,6 +16,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Use English throughout the documentation, Telegram access menu, OAuth consent page, and setup script.
 - Use `@bot_username test` for the opt-in guest diagnostics probe.
 - Document deployment from an empty Google Cloud project through the first Telegram reply.
+- Distinguish required Cloud Build trigger substitutions from optional overrides in the deployment guide.
 - Leave runtime variables under operator control by default. Cloud Build can still merge a deployment-specific non-secret JSON file when explicitly configured.
 
 ## [0.10.0] - 2026-12-17

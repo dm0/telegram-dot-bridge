@@ -152,20 +152,31 @@ In Cloud Build → Triggers, configure the trigger as follows.
 
 The pattern matches releases such as `v0.1.0` and `v1.2.3`. Leading zeroes, missing segments, prerelease suffixes, and build metadata are excluded. Protect creation and updates of `v*` tags with GitHub rulesets so only authorized accounts can trigger production releases. [Manage Cloud Build triggers](https://docs.cloud.google.com/build/docs/automating-builds/create-manage-triggers)
 
-| Substitution | Value |
+For a standard deployment, use the repository's [`cloudbuild.yaml`](cloudbuild.yaml) as-is. Enter the required substitutions and any overrides in the Cloud Build trigger.
+
+#### Required substitutions
+
+| Substitution | Value to enter in the trigger |
 | --- | --- |
 | `_REGION` | Value of `BRIDGE_REGION` |
-| `_FUNCTION_NAME` | Value of `BRIDGE_FUNCTION`; defaults to `telegram-dot-bridge` |
-| `_RUNTIME` | `nodejs24` |
-| `_ENTRY_POINT` | `bridge` |
-| `_SOURCE_DIR` | `app`, which contains `.gcloudignore` |
-| `_VERIFY_IMAGE` | `node:24-bookworm-slim` |
 | `_RUNTIME_SERVICE_ACCOUNT` | Value of `BRIDGE_RUNTIME_SA` |
 | `_FUNCTION_BUILD_SERVICE_ACCOUNT` | Value of `BRIDGE_BUILD_SA` |
 | `_STAGE_BUCKET` | Value of `BRIDGE_STAGE_BUCKET`, without `gs://` |
-| `_ARTIFACT_REPOSITORY` | Value of `BRIDGE_ARTIFACT_REPO`; defaults to `telegram-dot-bridge` |
-| `_MAX_INSTANCES` | Defaults to `2` |
-| `_RUNTIME_ENV_FILE` | Leave unset for the first deployment. The default is empty, which preserves runtime variables. |
+
+#### Optional substitutions with defaults
+
+Leave these out of the trigger to use the defaults from `cloudbuild.yaml`.
+
+| Substitution | Default | When to override |
+| --- | --- | --- |
+| `_FUNCTION_NAME` | `telegram-dot-bridge` | Set it to `BRIDGE_FUNCTION` if you chose a different function name. |
+| `_RUNTIME` | `nodejs24` | If the application has been adapted to another supported runtime. |
+| `_ENTRY_POINT` | `bridge` | If the function export changes. |
+| `_SOURCE_DIR` | `app` | If the application source moves to another directory with its own `.gcloudignore`. |
+| `_VERIFY_IMAGE` | `node:24-bookworm-slim` | If the build needs a different image to run the application checks. |
+| `_ARTIFACT_REPOSITORY` | `telegram-dot-bridge` | Set it to `BRIDGE_ARTIFACT_REPO` if you created a Docker repository with a different name. |
+| `_MAX_INSTANCES` | `2` | If you want a different limit, such as `1`. |
+| `_RUNTIME_ENV_FILE` | Empty | To merge non-secret settings from a JSON file in `deploy/`. Leave it unset for the first deployment and to preserve runtime variables on subsequent deployments. |
 
 Enter actual values in the trigger form. Cloud Build cannot read the variables exported in your shell. Cloud Build supplies `PROJECT_ID`, `TAG_NAME`, and `COMMIT_SHA` and deploys into the trigger's project. Keep secrets out of substitutions. [Cloud Build substitutions](https://docs.cloud.google.com/build/docs/configuring-builds/substitute-variable-values)
 
